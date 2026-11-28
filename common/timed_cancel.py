@@ -261,10 +261,12 @@ def _terminal(broker, state):
     return isinstance(state, str) and state in terminals[broker], isinstance(state, str) and state in cancelled[broker]
 
 
-def _write_cancel(adapter, broker, record, detail):
+def _write_cancel(adapter, broker, record, detail, *, observed_at=None):
     """Reuse the cancellation transport for the already validated exact ticket."""
     if broker == "alpaca":
         return adapter.http.request("DELETE", "/v2/orders/" + quote(record["order_id"], safe=""))
+    if broker == "bitget" and observed_at is not None and 0 <= time.monotonic() - observed_at <= .25:
+        return adapter._cancel_verified_stock_order(record["order_id"], detail, record["request"]["symbol"])
     target = {**detail, "order_id": record["order_id"], "client_order_id": record["client_order_id"]}
     return send_confirmed_cancel(adapter, broker, target)
 
@@ -322,6 +324,7 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     # leaves a never-dispatched cancel pending, safe for later recovery.
     try:
         detail, state = _detail(adapter, broker, record)
+        observed_at = time.monotonic() if broker == "bitget" else None
         terminal, cancelled = _terminal(broker, state)
         if terminal:
             result = _result(record, "cancel_requested" if cancelled else "no_action", terminal_confirmed=True,
@@ -357,7 +360,7 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     # conservatively disables another cancel, even if dispatch never happened.
     _save(journal, scope, record, "cancel_dispatching")
     try:
-        raw = _write_cancel(adapter, broker, record, detail)
+        raw = _write_cancel(adapter, broker, record, detail, observed_at=observed_at)
         record["cancellation"] = {"status": "cancel_requested", "raw": raw}
         next_state = "cancel_requested"
     except Exception as exc:

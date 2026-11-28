@@ -33,6 +33,31 @@ def detail(status="New", **updates):
     return order("accepted-id", quantity="0.125", status=status, **updates)
 
 
+def test_exact_detail_is_reused_only_within_the_same_short_cancel_step(runner):
+    record = {"order_id":"accepted-id","client_order_id":"cmd:fixture","request":{"symbol":"AAPL.US"}}
+    adapter = runner.adapter
+    adapter._request = Mock(return_value={"orderId":"accepted-id"})
+    with patch.object(timed.time, "monotonic", return_value=10):
+        timed._write_cancel(adapter,"bitget",record,detail(),observed_at=9.98)
+    adapter._request.assert_called_once_with("POST",PREFIX+"/trade/cancel-order",
+                                           payload={"orderId":"accepted-id","symbol":"AAPL.US"})
+    adapter._request = Mock(return_value=detail("Canceled"))
+    with patch.object(timed.time, "monotonic", return_value=11):
+        result=timed._write_cancel(adapter,"bitget",record,detail(),observed_at=9.98)
+    assert result["already_terminal"] and not result["cancel_requested"]
+    adapter._request.assert_called_once_with("GET",PREFIX+"/trade/order-detail",{"orderId":"accepted-id"})
+
+
+def test_reused_detail_must_match_exact_ticket_and_symbol(runner):
+    from common.errors import BrokerError
+    adapter=runner.adapter;adapter._request=Mock()
+    with pytest.raises(BrokerError):
+        adapter._cancel_verified_stock_order("different",detail(),"AAPL.US")
+    with pytest.raises(BrokerError):
+        adapter._cancel_verified_stock_order("accepted-id",detail(),"MSFT.US")
+    adapter._request.assert_not_called()
+
+
 @pytest.mark.parametrize("kind", ["limit", "market"])
 def test_preview_preserves_order_and_exposes_emulated_ioc(kind):
     instance = Runner("bitget", config(), False)
@@ -163,7 +188,7 @@ def test_definite_submission_rejection_does_not_leave_pending_cancel(runner):
 
 
 def test_cancel_timeout_recovery_reads_without_repeating_writes(runner):
-    runner.adapter._request = Mock(side_effect=[{"orderId": "accepted-id"}, detail(), detail(),
+    runner.adapter._request = Mock(side_effect=[{"orderId": "accepted-id"}, detail(),
         OutcomeUnknown("cancel timeout"), detail()])
     with patch.object(timed.time, "sleep"):
         result = runner.process(payload())
@@ -187,11 +212,11 @@ def test_restart_recovers_accepted_order_and_preserves_deadline(tmp_path):
 
     restarted = Runner("bitget", config(), True, path)
     restarted.adapter._stock_instrument = Mock(return_value=instrument()["list"][0])
-    restarted.adapter._request = Mock(side_effect=[detail(), detail(), {"orderId": "accepted-id"}, detail("Canceled")])
+    restarted.adapter._request = Mock(side_effect=[detail(), {"orderId": "accepted-id"}, detail("Canceled")])
     with patch.object(timed.time, "sleep"):
         assert restarted.recover_pending()["status"] == "ok"
     calls = restarted.adapter._request.call_args_list
     assert len([call for call in calls if call.args[0] == "POST"]) == 1
-    assert calls[2].args == ("POST", PREFIX + "/trade/cancel-order")
+    assert calls[1].args == ("POST", PREFIX + "/trade/cancel-order")
     assert restarted.process(payload())["status"] == "reconciled"
     restarted.close()

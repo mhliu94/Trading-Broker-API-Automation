@@ -450,11 +450,17 @@ def test_stock_brokers_cancel_native_ticket_and_preserve_partial_fill(journal, b
     instance.place_order = Mock(return_value=ack)
     instance.stock_order_detail = Mock(side_effect=[row, final])
     instance.cancel_stock_order = Mock(return_value={"accepted": True, "order_id": "stock-order"})
+    if broker == "bitget":
+        instance._cancel_verified_stock_order = Mock(return_value={"accepted": True, "order_id": "stock-order"})
     result = timed.execute(instance, broker, command(broker), journal, "scope")
     assert result["cancellation_confirmed"] is True
     assert result["terminal_state"] == closed_state
     assert result["order"] == final
-    instance.cancel_stock_order.assert_called_once_with("stock-order", symbol=request["symbol"])
+    if broker == "bitget":
+        instance._cancel_verified_stock_order.assert_called_once_with("stock-order", row, request["symbol"])
+        instance.cancel_stock_order.assert_not_called()
+    else:
+        instance.cancel_stock_order.assert_called_once_with("stock-order", symbol=request["symbol"])
     assert instance.stock_order_detail.call_count == 2
     assert timed.unresolved(journal, "scope") == []
 

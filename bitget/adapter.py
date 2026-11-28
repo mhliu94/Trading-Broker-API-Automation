@@ -568,6 +568,9 @@ class Adapter:
     def stock_order_detail(self, order_id):
         identity = self._identity({"orderId": order_id})
         row = self._request("GET", PREFIX + "/trade/order-detail", {"orderId": identity})
+        return self._validated_stock_detail(identity, row)
+
+    def _validated_stock_detail(self, identity, row):
         if not isinstance(row, dict) or self._identity(row) != identity:
             raise BrokerError("Stock+ order detail identity mismatch")
         if not self._is_stock(row):
@@ -578,7 +581,13 @@ class Adapter:
         return row
 
     def cancel_stock_order(self, order_id, symbol=None):
-        row = self.stock_order_detail(order_id)
+        return self._cancel_verified_stock_order(order_id, self.stock_order_detail(order_id), symbol)
+
+    def _cancel_verified_stock_order(self, order_id, detail, symbol):
+        # The timed-cancel workflow has just inspected this exact ticket.
+        # Manual, bulk and recovery callers still obtain a broker observation.
+        identity = self._identity({"orderId": order_id})
+        row = self._validated_stock_detail(identity, detail)
         if symbol is not None and self.stock_symbol(symbol) != row["symbol"]:
             raise BrokerError("Stock+ cancel symbol differs from the requested order")
         if self._stock_instrument(row["symbol"]) is None:

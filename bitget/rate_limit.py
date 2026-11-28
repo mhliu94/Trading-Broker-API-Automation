@@ -34,7 +34,7 @@ class TradeRateLimiter:
         self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
     @contextmanager
-    def _state(self):
+    def _state(self, *, read_only=False):
         with self.lock, operation_lock(self.path.with_suffix('.lock'), timeout=5):
             if self.path.exists():
                 try:
@@ -52,6 +52,8 @@ class TradeRateLimiter:
             if data.get('boot') != self.boot:
                 data = {'boot': self.boot, 'requests': [], 'cooldown': 0.0}
             yield data
+            if read_only:
+                return
             temporary = self.path.with_name(self.path.name + f'.{os.getpid()}.tmp')
             try:
                 temporary.write_text(json.dumps(data))
@@ -103,7 +105,7 @@ class TradeRateLimiter:
         while True:
             if stop is not None and stop.is_set():
                 raise MonitorStopped("Stock+ monitor stopped")
-            with self._state() as state:
+            with self._state(read_only=True) as state:
                 delay = state['cooldown'] - time.monotonic()
             if delay <= 0:
                 return (time.monotonic() - started) * 1000
