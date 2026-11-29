@@ -13,6 +13,7 @@ def encoded(value):
 class Journal:
     def __init__(self, path):
         path = Path(path).expanduser()
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=30)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -119,6 +120,15 @@ class Journal:
                 record["manual_reconciliation"] = dict(result)
                 if outcome == "found":
                     record["order_id"] = broker_order_id
+                    if not known_id and record.get("requested_time_in_force") == "ioc":
+                        from .timed_cancel import _ensure_ticket_clocks, remember_ioc_ticket
+                        _ensure_ticket_clocks(self.db)
+                        known_at = datetime.fromisoformat(result["reconciled_at"]).timestamp()
+                        known_at = remember_ioc_ticket(self.db, scope, command_id, broker_order_id, known_at)
+                        if known_at is None:
+                            raise CommandError("Reconciliation conflicts with an independently observed IOC ticket")
+                        record["accepted_at"] = known_at
+                        record["deadline_at"] = known_at + record.get("cancel_after_seconds", 1)
                     # Only a never-cancelled, previously unidentified submission
                     # may acquire a cancellation target. An ambiguous prior
                     # cancellation is never reset into a new write attempt.
@@ -131,6 +141,8 @@ class Journal:
                 record["state"] = state
                 self.db.execute("UPDATE timed_cancellations SET state=?,record=? WHERE scope=? AND command_id=?", (state, encoded(record), scope, command_id))
                 result["timed_cancellation_state"] = state
+                if outcome == "found" and state == "cancel_pending" and record.get("requested_time_in_force") == "ioc":
+                    result["ioc_cancel_due_at"] = record["deadline_at"]
             self.db.execute("UPDATE commands SET state='reconciled',result=? WHERE scope=? AND id=?",(encoded(result),scope,command_id))
             return result
 

@@ -1,16 +1,16 @@
 # Zhuorui Securities
 
-This group bridges the [requested Zhuorui Securities Automation project](https://github.com/mhliu94/Zhuorui-Securities-Automation) at commit `002aa6866b246dbc4c1f5e1f647019abc170080d`. It reuses its signed API client and configured imported session in a separate Python process. The source project is not copied into this deliverable. Only the common broker-api-scripts Kafka listener is needed; the upstream listener must remain stopped because both share its command journal and process lock.
+This group bridges the [requested Zhuorui Securities Automation project](https://github.com/mhliu94/Zhuorui-Securities-Automation) at commit `8fb595822f1fb11b86adb903f633762bf8bf7958`. It reuses its signed API client and configured imported session in a separate Python process. The source project is not copied into this deliverable. Only the common broker-api-scripts Kafka listener is needed; the upstream listener must remain stopped because both share its command journal and process lock.
 
 Implemented operations: native US market orders in regular hours; DAY limit orders; all holdings; today's open and historical orders; static capabilities; and a **new read-only symbol diagnostic** that combines quote identity, quote freshness, suspension status and US market-session status. Symbol visibility cannot prove account permission or LULD reopening-auction eligibility. Unknowns are returned as JSON `null`. No order is submitted to test tradability.
 
 The upstream session is encrypted with Windows DPAPI. Live calls must run on Windows under the Windows user who imported the session. This Linux-hosted deliverable can validate/dry-run orders and run mocked tests, but it cannot decrypt that Windows session. No account login, session import, APK capture, password reset or live trade is performed during setup here.
 
-Create an external pinned checkout on that Windows machine, then follow its [session setup guide](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/002aa6866b246dbc4c1f5e1f647019abc170080d/docs/api.md). For example, in PowerShell:
+Create an external pinned checkout on that Windows machine, then follow its [session setup guide](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/8fb595822f1fb11b86adb903f633762bf8bf7958/docs/api.md). For example, in PowerShell:
 
 ```powershell
 git clone https://github.com/mhliu94/Zhuorui-Securities-Automation.git C:\Trading\Zhuorui-Securities-Automation
-git -C C:\Trading\Zhuorui-Securities-Automation checkout 002aa6866b246dbc4c1f5e1f647019abc170080d
+git -C C:\Trading\Zhuorui-Securities-Automation checkout 8fb595822f1fb11b86adb903f633762bf8bf7958
 py -m venv C:\Trading\Zhuorui-Securities-Automation\.venv-api
 & C:\Trading\Zhuorui-Securities-Automation\.venv-api\Scripts\python.exe -m pip install -r C:\Trading\Zhuorui-Securities-Automation\requirements-api.txt
 ```
@@ -33,7 +33,7 @@ Today's orders combines the upstream current-order and date-filtered historical 
 
 `borrow_availability(symbol)` returns `unverified_api` and null shortability, easy-to-borrow, available quantity, fee and locate fields. The pinned upstream request allowlist and typed client provide no verified stock-borrow/locate endpoint. Neither `holdList` available shares nor a visible quote is borrowing inventory. This limitation is surfaced without making a test order or claiming zero availability.
 
-Reference interfaces: [client.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/002aa6866b246dbc4c1f5e1f647019abc170080d/zhuorui/api/client.py), [market_data.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/002aa6866b246dbc4c1f5e1f647019abc170080d/zhuorui/api/market_data.py), [execution.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/002aa6866b246dbc4c1f5e1f647019abc170080d/zhuorui/api/execution.py). These are user-provided integration references, not an official broker SDK or a claim of official API support.
+Reference interfaces: [client.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/8fb595822f1fb11b86adb903f633762bf8bf7958/zhuorui/api/client.py), [market_data.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/8fb595822f1fb11b86adb903f633762bf8bf7958/zhuorui/api/market_data.py), [execution.py](https://github.com/mhliu94/Zhuorui-Securities-Automation/blob/8fb595822f1fb11b86adb903f633762bf8bf7958/zhuorui/api/execution.py). These are user-provided integration references, not an official broker SDK or a claim of official API support.
 
 
 ## US-stock scope

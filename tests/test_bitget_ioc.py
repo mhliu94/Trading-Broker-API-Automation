@@ -13,7 +13,7 @@ from test_bitget import command, instrument, order
 
 def config(**updates):
     return {"trading_enabled": True, "journal_account": "ioc-test",
-            "ioc_policy": "timed_cancel", "ioc_cancel_after_seconds": 0.5,
+            "ioc_policy": "timed_cancel",
             "cancel_confirmation_delays_seconds": [0], **updates}
 
 
@@ -67,18 +67,19 @@ def test_preview_preserves_order_and_exposes_emulated_ioc(kind):
     assert result["request"]["submittedQuantity"] == "0.125"
     assert result["execution_plan"]["native_ioc"] is False
     assert result["execution_plan"]["requested_time_in_force"] == "ioc"
-    assert result["execution_plan"]["cancel_after_seconds"] == 0.5
+    assert result["execution_plan"]["cancel_after_seconds"] == 1
     assert result["requests_sent"] == 0
 
 
-def test_ioc_requires_opt_in_and_fok_remains_independent():
+def test_ioc_defaults_to_timed_cancel_and_native_policy_is_explicit():
     with pytest.raises(UnsupportedOrder):
-        Runner("bitget", {}, False).process(payload())
+        Runner("bitget", {"ioc_policy": "native"}, False).process(payload())
+    assert Runner("bitget", {}, False).process(payload())["execution_plan"]["cancel_after_seconds"] == 1
     with pytest.raises(UnsupportedOrder):
         Runner("bitget", config(), False).process(command(time_in_force="fok"))
     with pytest.raises(ConfigurationError, match="ioc_policy"):
         Runner("bitget", config(ioc_policy="bad"), False).process(payload())
-    other = Runner("alpaca", config(), False).process(payload(broker="alpaca", quantity="1"))
+    other = Runner("alpaca", config(ioc_policy="native"), False).process(payload(broker="alpaca", quantity="1"))
     assert "execution_plan" not in other
     assert other["request"]["time_in_force"] == "ioc"
 
@@ -113,7 +114,7 @@ def test_overnight_market_ioc_is_rejected_before_submission():
 
 
 @pytest.mark.parametrize("kind", ["limit", "market"])
-def test_waits_half_second_after_acceptance_then_cancels_partial_remainder(runner, kind):
+def test_waits_one_second_after_acceptance_then_cancels_partial_remainder(runner, kind):
     clock, events = [100.0], []
     row = detail(orderType="MO" if kind == "market" else "LO",
                  price=None if kind == "market" else "190.5", executedQuantity="0.05")
@@ -123,7 +124,7 @@ def test_waits_half_second_after_acceptance_then_cancels_partial_remainder(runne
         nonlocal canceled
         events.append((method, path, clock[0], payload))
         if path.endswith("place-order"):
-            clock[0] += 1.2  # A slow submission still gets the full 0.5-second wait.
+            clock[0] += 1.2  # A slow submission still gets the full one-second hold.
             return {"orderId": "accepted-id"}
         if path.endswith("cancel-order"):
             canceled = True
@@ -139,16 +140,16 @@ def test_waits_half_second_after_acceptance_then_cancels_partial_remainder(runne
     writes = [event for event in events if event[0] == "POST"]
     assert len(writes) == 2
     assert writes[1][1] == PREFIX + "/trade/cancel-order"
-    assert writes[1][2] == pytest.approx(101.7)
+    assert writes[1][2] == pytest.approx(102.2)
     assert writes[1][3] == {"orderId": "accepted-id", "symbol": "AAPL.US"}
-    sleep.assert_called_once_with(pytest.approx(0.5))
+    assert sum(call.args[0] for call in sleep.call_args_list) == pytest.approx(1)
     assert writes[0][3]["timeInForce"] == "Day"
     assert result["data"]["order"]["executedQuantity"] == "0.05"
     assert result["data"]["cancellation_confirmed"] is True
     assert result["data"]["native_ioc"] is False
     assert duplicate["duplicate"] is True and runner.trading_enabled()
     record = json.loads(runner.journal.db.execute("SELECT record FROM timed_cancellations").fetchone()[0])
-    assert record["deadline_at"] - record["accepted_at"] == 0.5
+    assert record["deadline_at"] - record["accepted_at"] == 1
 
 
 def test_already_filled_order_needs_no_cancel(runner):
@@ -207,7 +208,7 @@ def test_restart_recovers_accepted_order_and_preserves_deadline(tmp_path):
         with pytest.raises(KeyboardInterrupt):
             instance.process(payload())
     saved = json.loads(instance.journal.db.execute("SELECT record FROM timed_cancellations").fetchone()[0])
-    assert saved["deadline_at"] - saved["accepted_at"] == 0.5
+    assert saved["deadline_at"] - saved["accepted_at"] == 1
     instance.close()
 
     restarted = Runner("bitget", config(), True, path)

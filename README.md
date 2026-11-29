@@ -65,7 +65,7 @@ Today's orders are orders created/submitted in `[New York midnight, next midnigh
 
 ## FOK, borrowing and LULD
 
-Native FOK remains the default. Where native stock FOK is unavailable, `fok_order.py` rejects explicitly. Setting `fok_policy:"timed_cancel"` enables the reference-style limit-then-cancel workflow for the six direct adapters. It targets cancellation after one second from dispatch and **can partially fill**; it is not exchange-atomic FOK. Zhuorui uses its separate `allow_timed_cancel_fok` option and upstream journal. See [runtime recovery](docs/runtime.md).
+IOC defaults to a one-second client-side cancellation from the first verified ticket. Exact-ticket checks, status discovery and operator reconciliation share that clock. Direct adapters accept an explicit `ioc_policy:"native"` where the broker supports native IOC. Native FOK remains the default. Where native stock FOK is unavailable, `fok_order.py` rejects explicitly. Setting `fok_policy:"timed_cancel"` enables the reference-style limit-then-cancel workflow for the six direct adapters. It targets cancellation after one second from dispatch and **can partially fill**; it is not exchange-atomic FOK. Zhuorui uses its separate `allow_timed_cancel_fok` option and upstream journal. See [runtime recovery](docs/runtime.md).
 
 [Borrow API coverage](docs/borrow-availability.md) distinguishes short eligibility, ETB flags, available inventory, locate cost and recurring borrow rates. A missing API or field returns an explicit unavailable/unknown result, not zero. No query acquires a locate or opens a short. Robinhood's current Agentic workflow supports long equities; a shortability flag does not authorize a short order through that interface.
 

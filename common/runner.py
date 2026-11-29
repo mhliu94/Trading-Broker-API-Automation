@@ -73,6 +73,12 @@ class Runner:
                     "broker": self.broker, "results": results, "unresolved": outstanding,
                     "orders_replayed": False}
 
+    def recover_verified_ioc(self, command_id):
+        from .timed_cancel import drive_verified_ioc
+        if not self.execute or not self.lock_path or not self.journal:
+            raise ConfigurationError("Exact-ticket recovery requires the original live journal")
+        return drive_verified_ioc(self.adapter, self.broker, self.journal, self.scope, command_id)
+
     def process(self, payload, message_id=None, kafka_timestamp_ms=None, require_account=False):
         if self.execute and self.lock_path:
             with operation_lock(self.lock_path, timeout=float(self.config.get("lock_timeout_seconds", 30))):
@@ -161,9 +167,10 @@ class Runner:
                 "fok_policy": self.config.get("fok_policy", "native"),
                 "timed_cancel_requires_opt_in": True,
                 "timed_cancel_is_native_fok": False}
-            if self.broker == "bitget":
-                data["runtime"].update(ioc_policy=self.config.get("ioc_policy", "native"),
-                    ioc_cancel_after_seconds=self.config.get("ioc_cancel_after_seconds", 0.5),
+            from .timed_cancel import BROKERS as timed_brokers
+            if self.broker in timed_brokers:
+                data["runtime"].update(ioc_policy=self.config.get("ioc_policy", "timed_cancel"),
+                    ioc_cancel_after_seconds=self.config.get("ioc_cancel_after_seconds", 1),
                     timed_cancel_is_native_ioc=False)
             return {**base, "status": "ok", "data": data}
         elif not self.execute:

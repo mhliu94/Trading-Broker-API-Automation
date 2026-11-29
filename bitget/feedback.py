@@ -34,12 +34,18 @@ class CommandFeedback:
         self.routing = {k: v for k, v in runner.config['routing'].items()
                         if k in ('account_id', 'account_num_id')}
         self.records = []
+        self.unnumbered_iocs = set()
+        self.ticket_verified = None
 
     def refresh(self):
         # Independent connection: monitoring must never use the command thread's
         # SQLite connection. Only this stable account scope is eligible.
         with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             rows = db.execute('SELECT command,result FROM commands WHERE scope=?', (self.scope,)).fetchall()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='ioc_ticket_clocks'").fetchone():
+                waiting = db.execute("""SELECT command_id,record FROM timed_cancellations
+                    WHERE scope=? AND state IN ('submission_pending','submission_unknown')""", (self.scope,))
+                self.unnumbered_iocs = {cid for cid, raw in waiting if json.loads(raw).get('requested_time_in_force') == 'ioc'}
         self.records = [(json.loads(c), json.loads(r) if r else {}) for c, r in rows if c]
 
     @staticmethod
@@ -47,7 +53,7 @@ class CommandFeedback:
         data = result.get('data') or {}
         return result.get('broker_order_id') or data.get('orderId') or data.get('order_id')
 
-    def correlate(self, snapshot, remark=None):
+    def correlate(self, snapshot, remark=None, *, observed_at=None):
         matches = []
         for command, result in self.records:
             if command.get('action') != 'place_order':
@@ -71,6 +77,14 @@ class CommandFeedback:
                 and Decimal(command['limit_price']) != Decimal(str(snapshot.get('limit_price')))
                 or snapshot.get('command_id', command['id']) != command['id']):
             raise BrokerError('Broker order metadata conflicts with its command')
+        if observed_at is not None and command['id'] in self.unnumbered_iocs and remark == (
+                'cmd:' + hashlib.sha256(command['id'].encode()).hexdigest()[:60]):
+            from common.timed_cancel import remember_ioc_ticket
+            with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+                first = remember_ioc_ticket(db, self.scope, command['id'], snapshot['order_id'], observed_at.timestamp())
+            self.unnumbered_iocs.discard(command['id'])
+            if first is not None and self.ticket_verified:
+                self.ticket_verified(command['id'])
         return {**snapshot, 'command_id': command['id']}
 
     def rejections(self):

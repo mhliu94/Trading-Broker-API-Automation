@@ -12,7 +12,7 @@ from common.errors import AuthenticationError, BrokerError, ConfigurationError, 
 from common.equity_scope import require_us_equity, us_stock_symbol
 from common.utils import decimal_string, iso_utc
 
-PINNED_COMMIT = "52149ec52810a0872875f3860bbc0b3ed0cdaca9"
+PINNED_COMMIT = "8fb595822f1fb11b86adb903f633762bf8bf7958"
 
 
 class Adapter:
@@ -24,7 +24,7 @@ class Adapter:
 
     def capabilities(self):
         return {"broker": "zhuorui", "scope": "US whole-share equities through the pinned user-supplied runtime",
-                "order_types": ["market", "limit"], "limit_time_in_force": ["day"],
+                "order_types": ["market", "limit"], "limit_time_in_force": ["day", "ioc"],
                 "native_fok": False, "timed_cancel_opt_in": self.config.get("allow_timed_cancel_fok", False),
                 "timed_cancel_partial_fills_possible": True,
                 "market_regular_session_only": not self.config.get("allow_synthetic_extended_hours_market", False),
@@ -45,10 +45,12 @@ class Adapter:
         if quantity != quantity.to_integral_value():
             raise UnsupportedOrder("Zhuorui requires whole shares")
         tif = command.get("time_in_force", "day")
-        timed = tif == "fok"
-        if tif not in ("day", "fok"):
+        timed = tif in ("fok", "ioc")
+        if tif not in ("day", "fok", "ioc"):
             raise UnsupportedOrder("Zhuorui supports DAY; native GTC/IOC/FOK are unverified")
-        if timed and (kind != "limit" or not self.config.get("allow_timed_cancel_fok", False)):
+        if tif == "ioc" and kind != "limit":
+            raise UnsupportedOrder("Zhuorui timed IOC requires an exact limit order")
+        if tif == "fok" and (kind != "limit" or not self.config.get("allow_timed_cancel_fok", False)):
             raise UnsupportedOrder("Zhuorui has no native FOK; timed limit cancellation requires allow_timed_cancel_fok=true and can partially fill")
         options = command.get("options") or {}
         if set(options) - {"allow_pre_post"}:

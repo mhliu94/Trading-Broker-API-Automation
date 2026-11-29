@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect uncertain commands or record reviewed broker evidence; never trades."""
+"""Record reviewed broker evidence and resume a found IOC's exact-ticket cancellation."""
 import argparse
 from pathlib import Path
 import sys
@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--outcome",choices=["not_submitted","found","canceled","filled","rejected"])
     parser.add_argument("--evidence")
     parser.add_argument("--broker-order-id")
-    parser.add_argument("--execute",action="store_true",help="Record reconciliation locally after reviewing broker evidence; no order is sent")
+    parser.add_argument("--execute",action="store_true",help="Record verified evidence and resume any pending IOC cancellation for that exact ticket")
     args=parser.parse_args()
     try:
         _,config=load_config(args.config,args.broker,False)
@@ -42,8 +42,14 @@ def main():
                     if journal.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timed_cancellations'").fetchone():
                         from common.timed_cancel import unresolved
                         result["pending_timed_cancellations"] = unresolved(journal,scope)
-                print(encoded(result))
             finally:journal.close()
+        if isinstance(result, dict) and result.get("ioc_cancel_due_at") is not None:
+            from common.runner import Runner
+            _,live_config=load_config(args.config,args.broker,True)
+            runner=Runner(args.broker,live_config,True,path)
+            try:result["ioc_recovery"]=runner.recover_verified_ioc(args.command_id)
+            finally:runner.close()
+        print(encoded(result))
         return 0
     except BrokerError as exc:
         print(encoded({"status":"error","error":str(exc)}),file=sys.stderr);return 2

@@ -72,6 +72,8 @@ class StockMonitor:
         self.detail_cursor = 0
         self.closed = False
         self.feedback = CommandFeedback(runner)
+        self.ioc_tickets = queue.Queue()
+        self.feedback.ticket_verified = self.ioc_tickets.put
 
     def _seconds(self, key, default, low, high):
         value = self.settings.get(key, default)
@@ -101,9 +103,31 @@ class StockMonitor:
             thread = threading.Thread(target=self._worker, args=(name, target), name='bitget-' + name)
             thread.start()
             self.threads.append(thread)
+        # A uniquely correlated broker status can arrive while the submit HTTP
+        # request is still outstanding. The exact-ticket worker owns its SQLite
+        # connection and shares the durable dispatch claim with the submitter.
+        thread = threading.Thread(target=self._worker, args=('ioc', self._cancel_verified_iocs), name='bitget-ioc')
+        thread.start()
+        self.threads.append(thread)
+
+    def _cancel_verified_iocs(self):
+        from common.journal import Journal
+        from common.timed_cancel import drive_verified_ioc
+        journal = Journal(self.runner.journal_path)
+        try:
+            while True:
+                command_id = self.ioc_tickets.get()
+                if command_id is None:
+                    return
+                drive_verified_ioc(self.adapter, 'bitget', journal, self.runner.scope, command_id)
+        finally:
+            journal.close()
 
     def _worker(self, name, target):
         try:
+            if name == 'ioc':
+                target()
+                return
             with self.adapter.monitoring_requests(name, self.stop_event):
                 target()
         except MonitorStopped:
@@ -165,7 +189,7 @@ class StockMonitor:
                     continue
                 snapshot = validate_order_snapshot({**self.adapter.snapshot_order(raw, observed_at),
                                                      **self.routing, 'schema_version': 1})
-                snapshot = self.feedback.correlate(snapshot, raw.get('remark'))
+                snapshot = self.feedback.correlate(snapshot, raw.get('remark'), observed_at=observed_at)
                 identity = snapshot['order_id']
                 previous = self.known.get(identity)
                 if previous is not None and previous['symbol'] != snapshot['symbol']:
@@ -378,6 +402,7 @@ class StockMonitor:
             return
         self.stop_event.set()
         self.wake.set()
+        self.ioc_tickets.put(None)
         # Requests have finite timeouts; quota/backoff waits are interruptible.
         # Join before the consumer closes the publisher/producer they use.
         for thread in self.threads:

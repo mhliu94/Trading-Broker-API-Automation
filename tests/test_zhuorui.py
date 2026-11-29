@@ -25,10 +25,11 @@ def test_native_fok_never_claimed_and_timed_cancel_requires_opt_in():
     assert result["partial_fills_possible"] is True
     assert result["execution_semantics"] == "limit_then_timed_cancel"
     assert result["order_type"] == "fok"
+    assert Adapter({}).build_order(command(time_in_force="ioc"))["timed_cancel"]
 
 
 @pytest.mark.parametrize("changes", [{"quantity": "0.5"}, {"limit_price": "100.251"}, {"time_in_force": "gtc"},
-                                      {"time_in_force": "ioc"}, {"asset_class": "crypto"}])
+                                      {"order_type": "market", "time_in_force": "ioc"}, {"asset_class": "crypto"}])
 def test_incompatible_orders_are_rejected_without_rounding(changes):
     with pytest.raises(UnsupportedOrder):
         Adapter({}).build_order(command(**changes))

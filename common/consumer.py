@@ -189,8 +189,15 @@ def _consume(runner, config, max_messages=0):
         if reporter and not stopped:
             reporter.start(interval, reporting_error)
         next_monitor_health = 0.0
+        next_ticket_check = 0.0
+        check_ticket_links = runner.execute and runner.broker != "zhuorui" and isinstance(getattr(runner, "journal", None), Journal)
         while not stopped:
             if health and health.should_stop():break
+            if check_ticket_links and time.monotonic() >= next_ticket_check:
+                from .timed_cancel import verified_ioc_ids
+                for command_id in verified_ioc_ids(runner.journal, runner.scope):
+                    runner.recover_verified_ioc(command_id)
+                next_ticket_check = time.monotonic() + 1
             if automatic_reconciliation and time.monotonic() >= next_reconciliation:
                 reconcile()
                 if stopped:break
