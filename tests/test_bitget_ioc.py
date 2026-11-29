@@ -152,11 +152,41 @@ def test_waits_one_second_after_acceptance_then_cancels_partial_remainder(runner
     assert record["deadline_at"] - record["accepted_at"] == 1
 
 
+def test_instrument_and_detail_reads_complete_inside_the_verified_ticket_window(runner):
+    del runner.adapter._stock_instrument
+    clock = [100.]
+    actions = []
+    cancelled = []
+    def request(method, path, params=None, payload=None):
+        name = path.rsplit("/",1)[-1]
+        actions.append((name, clock[0]))
+        if name == "static":
+            clock[0] += .20
+            return instrument()
+        if name == "place-order":
+            clock[0] += .6
+            return {"orderId":"accepted-id"}
+        if name == "cancel-order":
+            cancelled.append(clock[0])
+            return {"orderId":"accepted-id", "symbol":"AAPL.US"}
+        assert name == "order-detail"
+        clock[0] += .19
+        return detail("Canceled" if cancelled else "New")
+    runner.adapter._request = request
+    with patch.object(timed.time, "time", side_effect=lambda:clock[0]), \
+         patch.object(timed.time, "monotonic", side_effect=lambda:clock[0]), \
+         patch.object(timed.time, "sleep", side_effect=lambda s:clock.__setitem__(0,clock[0]+s)):
+        runner.process(payload())
+    assert cancelled == pytest.approx([101.8])
+    assert [name for name,_ in actions].count("static") == 2
+
+
 def test_already_filled_order_needs_no_cancel(runner):
     runner.adapter._request = Mock(side_effect=[{"orderId": "accepted-id"}, detail("Filled")])
     with patch.object(timed.time, "sleep"):
         result = runner.process(payload())
     assert result["data"]["terminal_state"] == "Filled"
+    assert runner.adapter._stock_instrument.call_count == 1
     assert runner.adapter._request.call_count == 2
     assert runner.unresolved_timed() == []
 

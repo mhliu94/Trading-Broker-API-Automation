@@ -347,7 +347,9 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     deadline = time.monotonic() + remaining if ioc else None
     # Start the exact-ticket read just before the deadline. Its duration counts
     # toward the hold, including when an in-flight read runs past the deadline.
-    lead = .20 if ioc else 0
+    prepare_stock = (ioc and broker == "bitget" and remaining > .25
+                     and callable(getattr(type(adapter), "_prepare_timed_stock_cancel", None)))
+    lead = adapter.ioc_cancel_read_lead() if prepare_stock else .20 if ioc else 0
     if remaining > lead:
         time.sleep(remaining - lead)
     record["cancellation_deadline_missed"] = time.time() > record["deadline_at"] + 0.05
@@ -389,6 +391,21 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
         return result
     # This durable marker precedes the helper's reads AND write. A crash here
     # conservatively disables another cancel, even if dispatch never happened.
+    prepared = None
+    if prepare_stock:
+        try:
+            # Equity-board and currency verification are part of this exact
+            # cancellation. Perform the read inside the one-second window.
+            send = adapter._prepare_timed_stock_cancel(record["order_id"], detail, record["request"]["symbol"])
+            prepared = (time.monotonic(), send)
+        except BrokerError as exc:
+            if isinstance(exc, AuthenticationError):
+                record["authentication_error"] = True
+            result = _result(record, "outcome_unknown", terminal_confirmed=False, read_error=str(exc),
+                             message="Instrument verification failed before cancellation dispatch.")
+            record["result"] = result
+            _save(journal, scope, record, "cancel_pending")
+            return result
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining > 0:
@@ -400,7 +417,10 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     record["cancellation_deadline_missed"] = time.time() > record["deadline_at"] + 0.05
     _save(journal, scope, record, "cancel_dispatching")
     try:
-        raw = _write_cancel(adapter, broker, record, detail, observed_at=observed_at)
+        if prepared and 0 <= time.monotonic() - prepared[0] <= .25:
+            raw = prepared[1]()
+        else:
+            raw = _write_cancel(adapter, broker, record, detail, observed_at=observed_at)
         record["cancellation"] = {"status": "cancel_requested", "raw": raw}
         next_state = "cancel_requested"
     except Exception as exc:

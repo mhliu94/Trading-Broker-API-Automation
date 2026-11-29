@@ -440,7 +440,9 @@ class Adapter:
             raise BrokerError("Stock+ order omitted a valid timezone-aware submittedAt") from None
 
     def _stock_instrument(self, symbol):
+        started = time.monotonic()
         rows = self._list(self._request("GET", PREFIX + "/market/static", {"symbol": symbol}), "list")
+        self._instrument_read_seconds = time.monotonic() - started
         matches = [row for row in rows if row.get("symbol") == symbol]
         if not matches:
             return None
@@ -567,7 +569,9 @@ class Adapter:
 
     def stock_order_detail(self, order_id):
         identity = self._identity({"orderId": order_id})
+        started = time.monotonic()
         row = self._request("GET", PREFIX + "/trade/order-detail", {"orderId": identity})
+        self._order_detail_seconds = time.monotonic() - started
         return self._validated_stock_detail(identity, row)
 
     def _validated_stock_detail(self, identity, row):
@@ -584,6 +588,14 @@ class Adapter:
         return self._cancel_verified_stock_order(order_id, self.stock_order_detail(order_id), symbol)
 
     def _cancel_verified_stock_order(self, order_id, detail, symbol):
+        return self._prepare_timed_stock_cancel(order_id, detail, symbol)()
+
+    def ioc_cancel_read_lead(self):
+        instrument = getattr(self, "_instrument_read_seconds", .2)
+        detail = getattr(self, "_order_detail_seconds", instrument)
+        return min(.85, max(.20, detail + instrument + .04))
+
+    def _prepare_timed_stock_cancel(self, order_id, detail, symbol):
         # The timed-cancel workflow has just inspected this exact ticket.
         # Manual, bulk and recovery callers still obtain a broker observation.
         identity = self._identity({"orderId": order_id})
@@ -592,6 +604,9 @@ class Adapter:
             raise BrokerError("Stock+ cancel symbol differs from the requested order")
         if self._stock_instrument(row["symbol"]) is None:
             raise UnsupportedOrder("Stock+ cannot verify the order's US stock instrument")
+        return lambda: self._send_exact_stock_cancel(row)
+
+    def _send_exact_stock_cancel(self, row):
         if row["status"] in TERMINAL:
             return {"orderId": row["orderId"], "symbol": row["symbol"], "status": row["status"],
                     "already_terminal": True, "cancel_requested": False}
