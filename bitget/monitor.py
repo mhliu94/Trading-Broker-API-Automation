@@ -1,6 +1,6 @@
 """Independent, read-only Stock+ order and account monitoring.
 
-Stock+ has no documented order WebSocket. The REST fallback uses a shared quota,
+Stock+ has no documented order WebSocket. The REST fallback uses endpoint quotas,
 short post-action bursts, persistent connections, and a durable Kafka outbox.
 It cannot promise sustained sub-second detection under the published quota.
 """
@@ -18,7 +18,7 @@ import time
 from common.errors import AuthenticationError, BrokerError, ConfigurationError
 from common.publication import validate_order_snapshot
 from common.utils import parse_time, today_window
-from .rate_limit import MonitorStopped
+from .rate_limit import MonitorStopped, PollDeferred
 from .telemetry import LatencyLog
 from .adapter import ACTIVE
 from .feedback import CommandFeedback
@@ -55,6 +55,7 @@ class StockMonitor:
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.inbox = queue.Queue(maxsize=4)
+        self.details = queue.SimpleQueue()
         self.priority = deque(maxlen=256)
         self.threads = []
         self.failure = None
@@ -94,6 +95,7 @@ class StockMonitor:
         self.positions.observe(self.known.values())
         self.publisher.delivery_observer = self._delivered
         self.adapter.request_observer = self.log.emit
+        self.adapter.detail_observer = self._queue_detail
         self.log.emit('monitor_started', transport='rest', poll_seconds=self.poll_seconds,
                       active_orders_only=True, publication='changes_only',
                       burst_poll_seconds=self.burst_poll_seconds, burst_seconds=self.burst_seconds,
@@ -155,6 +157,12 @@ class StockMonitor:
             return {'transport': 'rest', 'status': 'failed' if self.failure else 'running',
                     'log_path': str(self.log_path), **self.status}
 
+    def _queue_detail(self, row):
+        # Reuse the timer's broker reads. Only the orders thread updates the
+        # published sequence and positions, with the usual correlation checks.
+        self.details.put(([row], 'command_detail', datetime.now(timezone.utc), time.monotonic()))
+        self.wake.set()
+
     def notify(self, result):
         """Wake on completed commands; acknowledgements are never treated as fills."""
         if result.get('action') not in {'place_order', 'cancel_order', 'cancel_open_orders',
@@ -171,7 +179,12 @@ class StockMonitor:
             elif isinstance(value, list):
                 for child in value:
                     scan(child)
-        scan(result.get('data'))
+        data = result.get('data')
+        if isinstance(data, dict) and data.get('completion_pending') and not result.get('duplicate'):
+            # The timer already needs a pre-cancel and terminal read. The
+            # handoff can precede the worker thread's first instruction.
+            return
+        scan(data)
         with self.lock:
             for identity in sorted(identities):
                 if identity not in self.priority:
@@ -269,6 +282,7 @@ class StockMonitor:
         backoff = 0.0
         retry_at = 0.0
         previous_poll = None
+        detail_deferred = False
         today_ids = set()
         while not self.stop_event.is_set():
             if self.wake.wait(max(0, next_poll - time.monotonic())):
@@ -277,14 +291,23 @@ class StockMonitor:
                 break
             if self.stop_event.wait(max(0, retry_at - time.monotonic())):
                 break
-            while True:
-                try:
-                    rows, source, observed_at, observed_mono = self.inbox.get_nowait()
-                except queue.Empty:
-                    break
-                self._observe(rows, source, observed_at, observed_mono)
             started = time.monotonic()
+            identity = None
             try:
+                observed_detail = False
+                for inbox in (self.details, self.inbox):
+                    while True:
+                        try:
+                            rows, source, observed_at, observed_mono = inbox.get_nowait()
+                        except queue.Empty:
+                            break
+                        self._observe(rows, source, observed_at, observed_mono)
+                        if source == 'command_detail':
+                            observed_detail = True
+                # Publishing a timer observation should not itself spend a
+                # today-orders request or move the next scheduled poll.
+                if observed_detail and started < next_poll and not self.priority:
+                    continue
                 self.feedback.refresh()
                 feedback_result = self.publisher.publish_orders(self.feedback.rejections() + list(self.pending.values()))
                 if feedback_result['failed']:
@@ -292,13 +315,17 @@ class StockMonitor:
                 else:
                     self._success('feedback')
                 with self.lock:
-                    identity = self.priority.popleft() if self.priority else None
+                    if self.priority and not detail_deferred:
+                        identity = self.priority.popleft()
                     while identity and self.known.get(identity, {}).get('status') in CLOSED:
                         identity = self.priority.popleft() if self.priority else None
-                missing = sorted(k for k, v in self.known.items() if v['status'] not in CLOSED and k not in today_ids)
-                if identity is None and missing and self.detail_turn:
+                missing = sorted(k for k, v in self.known.items()
+                                 if v['status'] not in CLOSED and k not in today_ids
+                                 and not self.runner.owns_live_ioc(v.get('command_id')))
+                if not detail_deferred and identity is None and missing and self.detail_turn:
                     identity = missing[self.detail_cursor % len(missing)]
                     self.detail_cursor += 1
+                detail_deferred = False
                 self.detail_turn = not self.detail_turn
                 if identity:
                     rows = [self.adapter.stock_order_detail(identity)]
@@ -318,6 +345,12 @@ class StockMonitor:
                 self._success('orders')
                 backoff = 0.0
                 retry_at = 0.0
+            except PollDeferred:
+                if identity:
+                    detail_deferred = True
+                    with self.lock:
+                        if identity not in self.priority:
+                            self.priority.append(identity)
             except MonitorStopped:
                 break
             except Exception as exc:
@@ -334,10 +367,29 @@ class StockMonitor:
         scope = self.runner.scope
         enabled = db.execute('SELECT enabled FROM settings WHERE scope=?', (scope,)).fetchone()
         unresolved = db.execute("SELECT 1 FROM commands WHERE scope=? AND state IN ('pending','unknown') LIMIT 1", (scope,)).fetchone()
-        timed = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timed_cancellations'").fetchone()
-        if timed:
-            timed = db.execute("SELECT 1 FROM timed_cancellations WHERE scope=? AND state NOT IN ('complete','authentication_rejected') LIMIT 1", (scope,)).fetchone()
-        return not (enabled and not enabled[0] or unresolved or timed)
+        if (enabled and not enabled[0]) or unresolved:
+            return False
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timed_cancellations'").fetchone():
+            return True
+        pending = db.execute("""SELECT command_id,state,record FROM timed_cancellations
+            WHERE scope=? AND state NOT IN ('complete','authentication_rejected')""", (scope,)).fetchall()
+        for cid, state, raw in pending:
+            if state not in ('cancel_pending', 'cancel_dispatching', 'cancel_requested'):
+                return False
+            record = json.loads(raw)
+            if (record.get('broker') != 'bitget' or record.get('requested_time_in_force') != 'ioc'
+                    or record.get('command_id') != cid or not record.get('background_ioc') or not record.get('order_id')
+                    or record.get('authentication_error') or record.get('result')
+                    or not self.runner.owns_live_ioc(cid)):
+                return False
+            # Only exempt a verified ticket with one matching, non-conflicting
+            # broker identity, never an interrupted or unresolved submission.
+            proof = db.execute("""SELECT clock.order_id,clock.conflict FROM ioc_ticket_clocks clock
+                JOIN commands cmd ON cmd.scope=clock.scope AND cmd.id=clock.command_id
+                WHERE clock.scope=? AND clock.command_id=? AND cmd.state='submitted'""", (scope, cid)).fetchone()
+            if not proof or proof[1] or proof[0] != record['order_id']:
+                return False
+        return True
 
     def _account(self):
         # Never share the command journal's SQLite connection across threads.
@@ -409,5 +461,6 @@ class StockMonitor:
             thread.join()
         self.publisher.delivery_observer = None
         self.adapter.request_observer = None
+        self.adapter.detail_observer = None
         self.log.close()
         self.closed = True

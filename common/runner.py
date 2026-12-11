@@ -60,6 +60,11 @@ class Runner:
                 del self._jobs[identity]
                 job.result()
 
+    def owns_live_ioc(self, command_id):
+        """Allow a monitor thread to check ownership without sharing the command DB."""
+        job = self._jobs.get(command_id)
+        return job is not None and job.running()
+
     def _settle_ioc(self, identity, receipt=None):
         from .timed_cancel import drive_verified_ioc
         journal = Journal(self.journal_path)

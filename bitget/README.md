@@ -55,7 +55,7 @@ Bitget. The post-action snapshot sleep does not run in this mode. Existing order
 execution policy, including `action_delay_seconds`, remains in force; monitoring
 continues during command execution.
 
-The default REST schedule is **1,200 ms** between order-query starts. The frequent
+The monitor targets one active-order poll per second, subject to available quota. The frequent
 `today-orders` requests pass repeated `status` filters for every nonterminal
 Stock+ state, including partial fills and pending cancellations/replacements.
 Previously active orders missing from that response are queried by their exact
@@ -72,9 +72,15 @@ changes and unchanged observations after restart are suppressed. Each message
 contains the full changed order snapshot. Failed/unacknowledged deliveries still
 retry from the durable outbox, so consumers must tolerate duplicate delivery.
 
-After a
-command completes, the monitor wakes immediately and requests a 250 ms cadence
-for up to two seconds, subject to the quota and request duration. Cash and positions refresh on a separate 30-second timer. Order observations update the local positions from cumulative fills. A broader today/history reconciliation runs every 60 seconds to catch
+For a background IOC, the monitor consumes the timer's verified order-detail
+responses and continues polling the active-order list. This avoids an extra
+order-detail lookup on every acknowledgement. A healthy timer owning a verified
+ticket keeps the account eligible. Unresolved submissions, conflicting IDs,
+interrupted timers and uncertain cancellations still block the account.
+Other completed commands request a 250 ms cadence for up to two seconds,
+subject to the quota and request duration. Cash and positions refresh on a
+separate 30-second timer. Order observations update the local positions from
+cumulative fills. A broader today/history reconciliation runs every 60 seconds to catch
 orders that were created and completed between polls, including manual orders.
 After initial discovery, history sweeps request only the interval since the previous successful read, with a one-second overlap across midnight. Discovery of older active orders uses
 the same nonterminal status filters every 300 seconds. These slower checks and
@@ -83,13 +89,23 @@ for active orders. Missing active orders are queried individually,
 including GTC orders created on earlier days. Only broker observations establish
 fills/cancellations; disappearance or an acknowledgement never establishes them.
 
-Stock+ order-query endpoints advertise 30 calls/30 seconds/UID and a 20 ms
-minimum spacing (checked 2026-11-05). All trade calls in this implementation share
-that conservative budget. Monitoring leaves five slots for command requests;
-history queries briefly defer to live polls without indefinite starvation. The quota file coordinates local processes
-using the same account label and survives process restarts. Other hosts or clients
-can still consume the broker's UID quota. HTTP 429 and explicit Bitget rate-limit
-codes `429` and `101108` establish a shared cooldown. Reads retry up to three
+Stock+ tracks limits per UID and endpoint. The worker keys each rolling window
+by the account's quota file and the endpoint path, excluding query parameters.
+Each trade endpoint has 30 calls per 30 seconds. The worker serializes requests
+to the same trade endpoint and allows 20 ms after a response before the next
+send. Background reads leave `monitor.command_reserve` slots (default five)
+on their own trade endpoint. Each market endpoint has 10 calls per second and
+up to five concurrent requests. Cash and position reads honor their own
+cooldowns. [REST rules](https://www.bitget.com/docs/uta/quick-start#rate-limit) ·
+[Order endpoints](https://www.bitget.com/docs/catalog/stock-plus/orders) ·
+[Market endpoints](https://www.bitget.com/docs/catalog/stock-plus/stock-quotes)
+
+The quota file coordinates local processes using the same account label and
+survives restarts. On upgrade, recent trade calls from the legacy shared file
+count against each trade endpoint until they expire. A legacy cooldown also
+runs to expiry. Other hosts or clients can still consume the same UID's quota.
+HTTP 429 and explicit Bitget rate-limit codes `429` and `101108` pause the
+affected endpoint. Reads retry up to three
 times with backoff of 0.25, 0.5 and 1 second. A rate-limited exact-ticket cancel
 can retry after a definite broker refusal. Each retry first reads that ticket
 and skips the write if it is already terminal or awaiting cancellation.
@@ -97,7 +113,7 @@ New-order submissions and ambiguous cancellation writes retain their journal
 reconciliation behavior. A numeric or HTTP-date `Retry-After` takes precedence
 when longer. Without a header, HTTP 429 uses the 30-second quota window and
 `101108` uses a 0.25-second minimum. A broker wait above 60 seconds ends the
-inline retry and leaves the account cooldown in effect. Set the Bitget config
+inline retry and leaves the endpoint cooldown in effect. Set the Bitget config
 field `rate_limit_retry_delays_seconds` to a list of up to eight backoff delays,
 or `[]` to disable automatic retries. Workers use separate
 persistent HTTP sessions and finite request timeouts.

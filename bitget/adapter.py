@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from common import latency
 import base64
-from collections import deque
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -26,6 +25,7 @@ from zoneinfo import ZoneInfo
 from common.errors import AuthenticationError, BrokerError, CommandError, ConfigurationError, UnsupportedOrder, OutcomeUnknown, RequestRejected
 from common.utils import decimal_string, iso_utc, parse_time
 from common.equity_scope import require_us_equity, us_stock_symbol
+from bitget.rate_limit import MonitorStopped, TradeRateLimiter
 
 AUTH_ERROR_CODES = {"40001", "40002", "40003", "40006", "40009", "40011", "40012",
                     "40014", "40018", "40025", "40030", "40036", "40037", "40038",
@@ -83,7 +83,6 @@ class Adapter:
             require_us_equity({}, self.config)
         except UnsupportedOrder as exc:
             raise ConfigurationError("Bitget adapter supports US stocks only") from exc
-        self._trade_times = deque()
         self._request_context = threading.local()
         self._retry_delays = self.config.get("rate_limit_retry_delays_seconds", [0.25, 0.5, 1.0])
         if (not isinstance(self._retry_delays, list) or len(self._retry_delays) > 8 or
@@ -91,12 +90,12 @@ class Adapter:
                     for delay in self._retry_delays)):
             raise ConfigurationError("rate_limit_retry_delays_seconds must contain at most eight positive delays of up to 60 seconds")
         self.request_observer = None
-        self._limiter = None
+        self.detail_observer = None
         monitor = self.config.get("monitor", {})
         if not isinstance(monitor, dict) or type(monitor.get("enabled", False)) is not bool:
             raise ConfigurationError("Bitget monitor must be an object with a boolean enabled flag")
-        if monitor.get("enabled"):
-            from bitget.rate_limit import TradeRateLimiter
+        self._pooled = bool(monitor.get("enabled"))
+        if self._pooled:
             account = self.config.get("journal_account")
             if not isinstance(account, str) or not account.strip():
                 raise ConfigurationError("Bitget monitoring requires a stable journal_account")
@@ -104,6 +103,8 @@ class Adapter:
             default_path = Path(__file__).resolve().parents[1] / '.state' / f'bitget.{scope}.quota.json'
             self._limiter = TradeRateLimiter(monitor.get('rate_limit_path', default_path),
                                             monitor.get('command_reserve', 5))
+        else:
+            self._limiter = TradeRateLimiter()
         try:
             self._session_name(self.config.get("default_outside_rth", "AnyTime"))
         except UnsupportedOrder as exc:
@@ -269,7 +270,6 @@ class Adapter:
             if stop is None:
                 time.sleep(delay)
             elif stop.wait(delay):
-                from bitget.rate_limit import MonitorStopped
                 raise MonitorStopped("Stock+ monitor stopped")
             # Only a definitively rejected exact-ticket cancel can reach this branch.
             if method == "POST":
@@ -281,9 +281,6 @@ class Adapter:
                             "cancel_requested": False, "already_terminal": row["status"] in TERMINAL}
 
     def _request_once(self, method: str, path: str, params=None, payload=None):
-        if self._limiter is None:
-            return self._raw_request(method, path, params, payload)
-        from bitget.rate_limit import MonitorStopped
         lane = getattr(self._request_context, 'lane', 'command')
         stop = getattr(self._request_context, 'stop', None)
         if stop is not None and stop.is_set():
@@ -295,18 +292,15 @@ class Adapter:
         self._request_context.http_status = None
         self._request_context.broker_code = None
         try:
-            if path.startswith(PREFIX + '/trade/'):
-                wait_ms = self._limiter.acquire(background=lane != 'command',
-                                                low_priority=lane == 'reconcile', stop=stop)
-            else:
-                wait_ms = self._limiter.wait_cooldown(stop)
-            sent = time.monotonic()
-            return self._raw_request(method, path, params, payload)
+            with self._limiter.request(path, background=lane != 'command', defer=lane == 'orders',
+                                       low_priority=lane == 'reconcile', stop=stop) as wait_ms:
+                sent = time.monotonic()
+                return self._raw_request(method, path, params, payload)
         except Exception as exc:
             error = type(exc).__name__
             raise
         finally:
-            if self.request_observer is not None:
+            if self.request_observer is not None and sent is not None:
                 ended = time.monotonic()
                 # No URL query, payload, signed headers, or broker error text.
                 try:
@@ -326,20 +320,7 @@ class Adapter:
         for key in ("api_key", "api_secret", "passphrase"):
             if not self.config.get(key):
                 raise ConfigurationError(f"Bitget config requires {key}")
-        if self._limiter is None and path.startswith(PREFIX + "/trade/"):
-            # Stock+ has its own quota, not UTA/crypto's higher rate. Pace all
-            # trade calls conservatively within this adapter process.
-            now = time.monotonic()
-            while self._trade_times and now - self._trade_times[0] >= 30:
-                self._trade_times.popleft()
-            delay = max(0, (self._trade_times[-1] + .02 - now) if self._trade_times else 0,
-                        (self._trade_times[0] + 30 - now) if len(self._trade_times) >= 30 else 0)
-            if delay:
-                time.sleep(delay)
-                now = time.monotonic()
-                while self._trade_times and now - self._trade_times[0] >= 30:
-                    self._trade_times.popleft()
-            self._trade_times.append(now)
+        endpoint = path
         signing_path = path
         if params:
             signing_params = params
@@ -365,7 +346,7 @@ class Adapter:
         try:
             request = requests.request
             timeout = self.config.get("timeout", 20)
-            if self._limiter is not None:
+            if self._pooled:
                 if not hasattr(self._request_context, 'session'):
                     self._request_context.session = requests.Session()
                 request = self._request_context.session.request
@@ -382,9 +363,8 @@ class Adapter:
         except ValueError:
             result = None
         code = str(result.get('code')) if isinstance(result, dict) else None
-        if self._limiter is not None:
-            self._request_context.http_status = response.status_code
-            self._request_context.broker_code = code
+        self._request_context.http_status = response.status_code
+        self._request_context.broker_code = code
         if not 200 <= response.status_code < 300 or not isinstance(result, dict) or str(result.get("code")) != "00000":
             error = self._response_error(response.status_code, result)
             explicit_limit = (isinstance(error, RequestRejected)
@@ -392,8 +372,7 @@ class Adapter:
             if response.status_code == 429 or explicit_limit:
                 fallback = 0.25 if code == "101108" else 30.0
                 delay = _retry_after(response.headers.get("Retry-After"), fallback)
-                if self._limiter is not None:
-                    self._limiter.throttle(delay)
+                self._limiter.throttle(endpoint, delay)
                 exact_cancel = (method == "POST" and path == PREFIX + "/trade/cancel-order" and explicit_limit
                                 and isinstance(payload, dict) and payload.get("orderId") and payload.get("symbol"))
                 if (method == "GET" and not isinstance(error, AuthenticationError)) or exact_cancel:
@@ -572,7 +551,11 @@ class Adapter:
         started = time.monotonic()
         row = self._request("GET", PREFIX + "/trade/order-detail", {"orderId": identity})
         self._order_detail_seconds = time.monotonic() - started
-        return self._validated_stock_detail(identity, row)
+        verified = self._validated_stock_detail(identity, row)
+        observer = self.detail_observer
+        if observer is not None and getattr(self._request_context, 'lane', 'command') == 'command':
+            observer(verified)
+        return verified
 
     def _validated_stock_detail(self, identity, row):
         if not isinstance(row, dict) or self._identity(row) != identity:

@@ -38,27 +38,36 @@ def payload(identity="rejected-1", **updates):
     return command(id=identity, account_id="TEST", **updates)
 
 
-def test_cancel_recovers_rate_limited_detail_then_sends_one_exact_write(runner):
+@pytest.fixture
+def elapsed():
+    now = [100.]
+    with patch("time.monotonic", side_effect=lambda: now[0]), patch(
+        "time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay + 1e-9)
+    ) as sleep:
+        yield sleep
+
+
+def test_cancel_recovers_rate_limited_detail_then_sends_one_exact_write(runner, elapsed):
     throttle = response(400, "101108", "minimum interval between calls")
     throttle.headers = {"Retry-After": "2"}
     ok = lambda data: response(200, "00000", "success", data=data)
-    with patch("time.sleep") as sleep, patch("requests.request", side_effect=[
+    with patch("requests.request", side_effect=[
             throttle, ok(order()), ok(order()), ok({"orderId": "001"})]) as request:
         result = runner.process({"id":"retry-cancel", "account_id":"TEST", "action":"cancel_order",
                                  "order_id":"001", "symbol":"AAPL"})
     assert result["status"] == "cancel_requested"
     assert [c.args[0] for c in request.call_args_list] == ["GET", "GET", "GET", "POST"]
     assert json.loads(request.call_args.kwargs["data"]) == {"symbol":"AAPL.US", "orderId":"001"}
-    sleep.assert_any_call(2)
+    elapsed.assert_any_call(2)
 
 
 @pytest.mark.parametrize("state,posts", [("New", 2), ("Filled", 1), ("PendingCancel", 1)])
-def test_rate_limited_cancel_rechecks_ticket_before_retry(runner, state, posts):
+def test_rate_limited_cancel_rechecks_ticket_before_retry(runner, elapsed, state, posts):
     ok = lambda data: response(200, "00000", "success", data=data)
     replies = [ok(order()), response(400, "101108", "too fast"), ok(order(status=state))]
     if posts == 2:
         replies.append(ok({"orderId": "001"}))
-    with patch("time.sleep"), patch("requests.request", side_effect=replies) as request:
+    with patch("requests.request", side_effect=replies) as request:
         result = runner.adapter.cancel_stock_order("001", symbol="AAPL")
     assert result["orderId"] == "001"
     assert [c.args[0] for c in request.call_args_list] == ["GET", "POST", "GET"] + (["POST"] if posts==2 else [])
@@ -66,8 +75,8 @@ def test_rate_limited_cancel_rechecks_ticket_before_retry(runner, state, posts):
     assert writes == [{"symbol":"AAPL.US","orderId":"001"}] * posts
 
 
-def test_rate_limited_read_exhaustion_and_ambiguous_cancel(runner):
-    with patch("time.sleep"), patch("requests.request", return_value=response(400,"101108","too fast")) as request:
+def test_rate_limited_read_exhaustion_and_ambiguous_cancel(runner, elapsed):
+    with patch("requests.request", return_value=response(400,"101108","too fast")) as request:
         with pytest.raises(RequestRejected) as exc:
             runner.adapter.stock_order_detail("001")
         assert exc.value.code=="101108" and request.call_count==4
@@ -77,15 +86,15 @@ def test_rate_limited_read_exhaustion_and_ambiguous_cancel(runner):
         assert [c.args[0] for c in request.call_args_list] == ["GET","POST"]
 
 
-def test_unstructured_http_429_retries_read_but_not_cancel(runner):
+def test_unstructured_http_429_retries_read_but_not_cancel(runner, elapsed):
     busy = Mock(status_code=429, headers={"Retry-After":"1"})
     busy.json.side_effect = ValueError("no JSON")
     ok = response(200, "00000", "success", data=order())
-    with patch("time.sleep") as sleep, patch("requests.request", side_effect=[busy, ok, busy]) as request:
+    with patch("requests.request", side_effect=[busy, ok, busy]) as request:
         with pytest.raises(OutcomeUnknown):
             runner.adapter.cancel_stock_order("001")
     assert [c.args[0] for c in request.call_args_list] == ["GET","GET","POST"]
-    sleep.assert_any_call(1)
+    elapsed.assert_any_call(1)
 
 
 def test_long_broker_wait_ends_inline_retry(runner):
@@ -98,7 +107,7 @@ def test_long_broker_wait_ends_inline_retry(runner):
 
 
 @pytest.mark.parametrize("status,code", [(400, "40017"), (200, "40017"), (200, "25202"), (429, "429")])
-def test_clear_rejection_is_cached_and_next_order_can_submit(runner, status, code):
+def test_clear_rejection_is_cached_and_next_order_can_submit(runner, elapsed, status, code):
     with patch("requests.request", side_effect=[response(status, code), response(200, "00000", "success", data={"orderId": "next-id"})]) as request:
         first = runner.process(payload())
         assert first["status"] == "rejected" and first["submission_outcome"] == "not_submitted"

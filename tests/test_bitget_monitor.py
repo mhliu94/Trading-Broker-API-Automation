@@ -10,7 +10,7 @@ import pytest
 
 from bitget.adapter import Adapter, PREFIX
 from bitget.monitor import StockMonitor
-from bitget.rate_limit import MonitorStopped, TradeRateLimiter
+from bitget.rate_limit import MonitorStopped, PollDeferred, TradeRateLimiter
 from common.errors import AuthenticationError, ConfigurationError, RequestRejected
 from common.publication import SnapshotPublisher
 from common.runner import Runner
@@ -162,6 +162,17 @@ def test_invalid_row_does_not_hide_valid_sibling_or_infer_cancellation(monitor):
     assert [r['order_id'] for _, r in monitor.publisher.producer.sent] == ['002']
 
 
+DETAIL = PREFIX + "/trade/order-detail"
+PLACE = PREFIX + "/trade/place-order"
+CANCEL = PREFIX + "/trade/cancel-order"
+STATIC = PREFIX + "/market/static"
+
+
+def spend(limiter, path=DETAIL, **options):
+    with limiter.request(path, **options) as waited:
+        return waited
+
+
 def test_quota_is_shared_and_background_leaves_command_reserve(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr('time.monotonic', lambda: now[0])
@@ -169,17 +180,17 @@ def test_quota_is_shared_and_background_leaves_command_reserve(tmp_path, monkeyp
     first = TradeRateLimiter(tmp_path / 'quota.json')
     second = TradeRateLimiter(tmp_path / 'quota.json')
     for _ in range(25):
-        first.acquire(background=True)
+        spend(first, background=True)
         now[0] += .021
     stop = threading.Event()
     stop.wait = lambda seconds: stop.set()
     with pytest.raises(MonitorStopped):
-        second.acquire(background=True, stop=stop)
+        spend(second, background=True, stop=stop)
     before = now[0]
-    second.acquire()
+    spend(second)
     assert now[0] - before < .1
     state = json.loads((tmp_path / 'quota.json').read_text())
-    assert len(state['requests']) == 26
+    assert len(state['endpoints'][DETAIL]['requests']) == 26
 
 
 def test_background_burst_never_exceeds_sliding_budget(tmp_path, monkeypatch):
@@ -189,7 +200,7 @@ def test_background_burst_never_exceeds_sliding_budget(tmp_path, monkeypatch):
     limiter = TradeRateLimiter(tmp_path / 'quota.json')
     times = []
     for _ in range(55):
-        limiter.acquire(background=True)
+        spend(limiter, background=True)
         times.append(now[0])
     assert all(sum(0 <= t - earlier < 30 for earlier in times) <= 25 for t in times)
 
@@ -201,7 +212,7 @@ def test_1200ms_polling_fits_background_budget_with_five_command_slots(tmp_path,
     limiter = TradeRateLimiter(tmp_path / 'quota.json')
     for poll in range(100):
         now[0] = 100 + poll * 1.2
-        assert limiter.acquire(background=True) < .001
+        assert spend(limiter, background=True) < .001
     assert limiter.reserve == 5
 
 
@@ -211,21 +222,104 @@ def test_reconciliation_priority_deferral_is_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr('time.sleep', lambda seconds: now.__setitem__(0, now[0] + seconds + 1e-8))
     limiter = TradeRateLimiter(tmp_path / 'quota.json')
     for _ in range(20):
-        limiter.acquire(background=True)
+        spend(limiter, background=True)
         now[0] += .021
     before = now[0]
-    limiter.acquire(background=True, low_priority=True)
+    spend(limiter, background=True, low_priority=True)
     assert now[0] - before < 2
 
 
-def test_429_cooldown_also_covers_asset_queries_without_spending_trade_slots(tmp_path, monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr('time.monotonic', lambda: now[0])
-    monkeypatch.setattr('time.sleep', lambda seconds: now.__setitem__(0, now[0] + seconds + 1e-8))
-    limiter = TradeRateLimiter(tmp_path / 'quota.json')
-    limiter.throttle('7')
-    assert limiter.wait_cooldown() >= 7000
-    assert json.loads((tmp_path / 'quota.json').read_text())['requests'] == []
+@pytest.fixture
+def quota_clock(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay + 1e-9))
+    return now
+
+
+def test_endpoints_have_independent_windows_and_shared_order_ids(tmp_path, quota_clock):
+    path = tmp_path / "quota.json"
+    first, second = TradeRateLimiter(path), TradeRateLimiter(path)
+    for i in range(30):
+        for endpoint in (DETAIL, PLACE, CANCEL):
+            assert spend(first, endpoint + "?id=" + str(i)) == 0
+        quota_clock[0] += .021
+    assert spend(second, PREFIX + "/trade/today-orders") == 0
+    assert spend(second, DETAIL + "?id=another") == pytest.approx(29370, abs=.001)
+    state = json.loads(path.read_text())["endpoints"]
+    assert len(state) == 4 and len(state[PLACE]["requests"]) == 30
+
+
+def test_throttle_only_affects_the_same_endpoint_even_after_reopen(tmp_path, quota_clock):
+    path = tmp_path / "quota.json"
+    TradeRateLimiter(path).throttle(DETAIL + "?orderId=123", 7)
+    limiter = TradeRateLimiter(path)
+    assert spend(limiter, PREFIX + "/asset/account") == 0
+    assert spend(limiter, CANCEL) == 0
+    assert spend(limiter, DETAIL + "?orderId=456") == pytest.approx(7000, abs=.001)
+
+
+def test_market_window_and_concurrency_are_scoped_per_endpoint(tmp_path, quota_clock):
+    from contextlib import ExitStack
+    path = tmp_path / "quota.json"
+    limiter = TradeRateLimiter(path)
+    other = TradeRateLimiter(path)
+    stop = threading.Event()
+    stop.wait = lambda delay: stop.set()
+    with ExitStack() as slots:
+        for _ in range(5):
+            slots.enter_context(limiter.request(STATIC))
+        with pytest.raises(MonitorStopped):
+            spend(other, STATIC, stop=stop)
+        assert spend(other, PREFIX + "/market/quote") == 0
+    for _ in range(5):
+        spend(limiter, STATIC)
+    assert spend(other, STATIC) == pytest.approx(1000, abs=.001)
+
+
+def test_old_shared_window_and_cooldown_age_out_without_reset(tmp_path, quota_clock):
+    path = tmp_path / "quota.json"
+    limiter = TradeRateLimiter(path)
+    path.write_text(json.dumps(dict(boot=limiter.boot, requests=[90.] * 30, cooldown=102., completed=99.9)))
+    assert spend(limiter, STATIC) == pytest.approx(2000, abs=.001)
+    assert spend(limiter, PLACE) == pytest.approx(18000, abs=.001)
+    assert spend(limiter, CANCEL) == 0
+    assert "legacy" not in json.loads(path.read_text())
+
+
+def test_inflight_requests_do_not_block_unrelated_endpoints(tmp_path, quota_clock):
+    path = tmp_path / "quota.json"
+    a, b = TradeRateLimiter(path), TradeRateLimiter(path)
+    with a.request(DETAIL):
+        assert spend(b, CANCEL) == 0
+        quota_clock[0] += .2
+    assert spend(b, DETAIL) == pytest.approx(20, abs=.001)
+
+
+def test_busy_poll_can_yield_without_spending_quota(tmp_path, quota_clock):
+    limiter = TradeRateLimiter(tmp_path / "quota.json")
+    limiter.throttle(DETAIL, 20)
+    with pytest.raises(PollDeferred):
+        spend(limiter, DETAIL, background=True, defer=True)
+    assert quota_clock[0] == 100
+    assert spend(limiter, CANCEL) == 0
+    buckets = json.loads(limiter.path.read_text())["endpoints"]
+    assert buckets[DETAIL]["requests"] == []
+    assert len(buckets[CANCEL]["requests"]) == 1
+
+
+def test_shared_quota_file_reset_only_on_reboot(tmp_path, quota_clock):
+    path = tmp_path / "quota.json"
+    limiter = TradeRateLimiter(path)
+    limiter.throttle(CANCEL, 20)
+    saved = json.loads(path.read_text())
+    saved["boot"] = "previous-boot"
+    path.write_text(json.dumps(saved))
+    assert spend(limiter, CANCEL) == 0
+    assert json.loads(path.read_text())["boot"] == limiter.boot
+    path.write_text(json.dumps({"boot": limiter.boot, "endpoints": {PLACE: {"requests": [True]}}}))
+    with pytest.raises(ConfigurationError):
+        spend(limiter, PLACE)
 
 
 def test_quota_reservations_are_atomic_across_local_instances(tmp_path):
@@ -235,7 +329,7 @@ def test_quota_reservations_are_atomic_across_local_instances(tmp_path):
         try:
             limiter = TradeRateLimiter(path)
             for _ in range(6):
-                limiter.acquire()
+                spend(limiter)
         except Exception as exc:
             errors.append(exc)
     threads = [threading.Thread(target=acquire) for _ in range(3)]
@@ -244,7 +338,7 @@ def test_quota_reservations_are_atomic_across_local_instances(tmp_path):
     for thread in threads:
         thread.join(timeout=3)
     assert not errors and not any(t.is_alive() for t in threads)
-    requests = json.loads(path.read_text())['requests']
+    requests = json.loads(path.read_text())['endpoints'][DETAIL]['requests']
     assert len(requests) == 18
     assert all(b - a >= .0199 for a, b in zip(requests, requests[1:]))
 
@@ -269,7 +363,7 @@ def test_request_pooling_metrics_and_telemetry_failure_cannot_change_ack(monitor
     assert all(secret not in text for secret in ('secret-key', 'secret-value', 'secret-pass', 'ACCESS-SIGN'))
 
 
-def test_429_sets_shared_cooldown_and_does_not_retry_write(monitor):
+def test_429_sets_endpoint_cooldown_and_does_not_retry_write(monitor):
     response = Mock(status_code=429, headers={'Retry-After': '7'})
     response.json.return_value = {'code': '429', 'msg': 'Too many requests', 'data': None}
     with patch('requests.Session') as session:
@@ -278,7 +372,7 @@ def test_429_sets_shared_cooldown_and_does_not_retry_write(monitor):
             monitor.adapter._request('POST', PREFIX + '/trade/place-order', payload={})
         assert session.return_value.request.call_count == 1
     state = json.loads(Path(monitor.settings['rate_limit_path']).read_text())
-    assert state['cooldown'] > time.monotonic() + 6
+    assert state['endpoints'][PLACE]['cooldown'] > time.monotonic() + 6
 
 
 def test_command_ack_only_wakes_monitor_never_invents_a_fill(monitor):
@@ -286,6 +380,64 @@ def test_command_ack_only_wakes_monitor_never_invents_a_fill(monitor):
     assert monitor.wake.is_set() and list(monitor.priority) == ['001']
     assert monitor.burst_until > time.monotonic()
     assert not monitor.publisher.producer.sent
+
+
+def test_pending_timer_shares_verified_detail_instead_of_polling_twice(monitor):
+    monitor.adapter.detail_observer = monitor._queue_detail
+    monitor.notify({"action": "place_order", "status": "submitted", "id": "timer",
+                    "data": {"order_id": "001", "completion_pending": True}})
+    assert not monitor.priority and not monitor.publisher.producer.sent
+    monitor.adapter._request = Mock(return_value=raw(status="Canceled"))
+    monitor.adapter.stock_order_detail("001")
+    assert monitor.wake.is_set()
+    monitor._observe(*monitor.details.get_nowait())
+    assert [s["status"] for _, s in monitor.publisher.producer.sent] == ["CANCELED"]
+    with monitor.adapter.monitoring_requests("orders", monitor.stop_event):
+        monitor.adapter.stock_order_detail("001")
+    assert monitor.details.empty()
+
+
+def test_only_a_running_verified_ioc_can_keep_account_eligible(monitor):
+    from concurrent.futures import Future
+    from common import timed_cancel
+
+    runner = monitor.runner
+    runner.config["trading_enabled"] = True
+    db = runner.journal.db
+    scope = runner.scope
+    timed_cancel._ensure(runner.journal)
+    record = {"broker": "bitget", "requested_time_in_force": "ioc", "background_ioc": True,
+              "command_id": "test", "order_id": "verified"}
+    runner.journal.reserve(scope, {"id": "test"})
+    with db:
+        db.execute("INSERT INTO timed_cancellations VALUES (?,?,?,?,?,?)",
+                   (scope, "test", "bitget", "digest", "cancel_pending", json.dumps(record)))
+    job = Future()
+    runner._jobs["test"] = job
+    assert job.set_running_or_notify_cancel()
+    try:
+        assert not monitor._account_enabled(db)
+        runner.journal.finish(scope, "test", {"status": "submitted"})
+        assert not monitor._account_enabled(db)
+        with db:
+            timed_cancel.remember_ioc_ticket(db, scope, "test", "verified", time.time())
+        for state in ("cancel_pending", "cancel_dispatching", "cancel_requested"):
+            timed_cancel._save(runner.journal, scope, record, state)
+            assert monitor._account_enabled(db)
+        for state in ("submission_unknown", "cancel_unknown", "cancel_unconfirmed"):
+            timed_cancel._save(runner.journal, scope, record, state)
+            assert not monitor._account_enabled(db)
+        timed_cancel._save(runner.journal, scope, record, "cancel_pending")
+        runner.config["trading_enabled"] = False
+        assert not monitor._account_enabled(db)
+        runner.config["trading_enabled"] = True
+        with db:
+            timed_cancel.remember_ioc_ticket(db, scope, "test", "conflicting", time.time())
+        assert not monitor._account_enabled(db)
+    finally:
+        job.set_result(None)
+        runner.collect_iocs()
+    assert not monitor._account_enabled(db)
 
 
 def test_slow_account_read_does_not_block_order_worker_and_shutdown_joins(monitor):

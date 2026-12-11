@@ -262,12 +262,18 @@ def test_plain_ticker_normalization_matches_shared_us_stock_scope():
         Adapter({}).build_order(command(market="HK"))
 
 
-def test_trade_requests_are_locally_paced_to_stockplus_quota():
+def test_standalone_adapter_paces_each_endpoint_independently(monkeypatch):
     adapter = Adapter({"api_key": "k", "api_secret": "s", "passphrase": "p"})
-    adapter._trade_times.extend([0.0] * 30)
+    now = [100.]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setattr("time.sleep", lambda delay: now.__setitem__(0, now[0] + delay + 1e-9))
     response = Mock(status_code=200)
     response.json.return_value = {"code": "00000", "data": {"orders": []}}
-    with patch("time.monotonic", side_effect=[1.0, 30.0]), patch("time.sleep") as sleep, patch("requests.request", return_value=response):
+    with patch("requests.request", return_value=response):
+        for _ in range(30):
+            adapter._request("GET", PREFIX + "/trade/today-orders", {"market": "US"})
+            now[0] += .03
+        adapter._request("GET", PREFIX + "/trade/history-orders", {"market": "US"})
+        assert now[0] == pytest.approx(100.9)
         adapter._request("GET", PREFIX + "/trade/today-orders", {"market": "US"})
-    sleep.assert_called_once_with(29.0)
-    assert list(adapter._trade_times) == [30.0]
+        assert now[0] == pytest.approx(130)
