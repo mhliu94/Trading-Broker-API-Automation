@@ -225,6 +225,15 @@ def normalize(payload, broker, config, message_id=None, require_account=False):
         options[key] = extended
     result.update(action="place_order", symbol=symbol, side=side, quantity=quantity,
                   order_type=kind, time_in_force=tif, options=options)
+    if "ioc_cancel_after_ms" in payload:
+        delay = payload["ioc_cancel_after_ms"]
+        if tif != "ioc" or type(delay) is not int or not 0 <= delay <= 300_000:
+            raise CommandError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+        if broker == "zhuorui":
+            raise CommandError("Per-order IOC milliseconds require the direct broker listener")
+        if delay and config.get("ioc_policy") == "native":
+            raise CommandError("A positive IOC delay requires timed cancellation")
+        result["ioc_cancel_after_ms"] = delay
     if price is not None:
         result["limit_price"] = price
     if configured_asset is not None:

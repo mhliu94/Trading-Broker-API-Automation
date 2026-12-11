@@ -202,3 +202,37 @@ def test_consumer_persists_rejection_before_committing_input(runner, monkeypatch
     consume(runner, {'kafka': {'publish_snapshots': False}}, max_messages=1)
     consumer.commit.assert_called_once()
     runner.adapter.place_order.assert_not_called()
+
+def test_auth_rejection_is_in_the_outbox_before_commit_and_intake_stops(runner, monkeypatch):
+    import kafka
+    from common.consumer import consume
+    from common.errors import AuthenticationError
+
+    runner.config["monitor"] = {"enabled": True}
+    runner.adapter.place_order.side_effect = AuthenticationError("access denied", no_submission=True)
+    consumer, producer, monitor = Mock(), Mock(), Mock()
+    monitor.failure = None
+    monitor.snapshot.return_value = {}
+    raw = payload(ts=datetime.now(timezone.utc).isoformat())
+    msg = SimpleNamespace(topic="trading-commands", partition=0, offset=5,
+                          timestamp=int(datetime.now(timezone.utc).timestamp() * 1000),
+                          value=json.dumps(raw).encode())
+    consumer.poll.side_effect = [{0: [msg]}, AssertionError("intake continued after authentication denial")]
+    consumer.topics.return_value = {"account-details", "order-status", "trading-commands"}
+    producer.send.return_value.get.return_value = SimpleNamespace(partition=0, offset=7)
+    monkeypatch.setattr(kafka, "KafkaConsumer", Mock(return_value=consumer))
+    monkeypatch.setattr(kafka, "KafkaProducer", Mock(return_value=producer))
+    monkeypatch.setattr("bitget.monitor.StockMonitor", Mock(return_value=monitor))
+
+    def committed(offsets):
+        assert next(iter(offsets.values())).offset == 6
+        sent = json.loads(producer.send.call_args.kwargs["value"])
+        assert sent["status"] == "REJECTED" and sent["command_id"] == raw["command_id"]
+        assert sent["filled_quantity"] == 0
+
+    consumer.commit.side_effect = committed
+    consume(runner, {"kafka": {"publish_snapshots": True}})
+    consumer.commit.assert_called_once()
+    runner.adapter.place_order.assert_called_once()
+    assert runner.process(raw)["duplicate"]
+    runner.adapter.place_order.assert_called_once()

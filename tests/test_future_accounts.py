@@ -76,6 +76,12 @@ def test_account_routing_and_offline_order_plans(broker):
     assert runner.process({**raw, "account_id": "NEXTGEN-B"}, require_account=True)["status"] == "ignored"
     ioc = runner.process({**raw, "type": "LIMIT_ORDER_IOC", "time_in_force": "IOC", "cancel_unfilled": True})
     assert ioc["execution_plan"]["cancel_after_seconds"] == 1 and ioc["execution_plan"]["partial_fills_possible"]
+    for delay in (0, 4000, 5317, 6000):
+        command = {**raw, "type": "LIMIT_ORDER_IOC", "time_in_force": "IOC",
+                   "cancel_unfilled": True, "ioc_cancel_after_ms": delay}
+        plan = runner.process(command, require_account=True)["execution_plan"]
+        assert plan["cancel_after_seconds"] == delay / 1000
+        assert "ioc_cancel_after_ms" not in plan["request"]
 
 
 @pytest.mark.parametrize("broker", NAMES)

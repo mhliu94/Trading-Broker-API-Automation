@@ -239,3 +239,44 @@ def test_old_unexplained_unknown_is_not_automatically_cleared(runner):
     runner.journal.finish(runner.scope, original["id"], {"status": "unknown", "error": "Bitget returned HTTP 400"})
     runner.recover_pending()
     assert len(runner.journal.unresolved(runner.scope)) == 1
+
+@pytest.mark.parametrize("tif", ["day", "ioc"])
+def test_auth_denial_is_reported_once_and_survives_restart(runner, tif):
+    from bitget.feedback import CommandFeedback
+
+    raw = payload(time_in_force=tif)
+    with patch("requests.request", return_value=response(403, "40009", "Access denied")) as request:
+        result = runner.process(raw)
+        assert result["status"] == "rejected" and result["authentication_required"]
+        assert result["submission_outcome"] == "not_submitted"
+        assert request.call_count == 1
+    restarted = Runner("bitget", runner.config, True, runner.journal_path)
+    try:
+        restarted.adapter.place_order = Mock(side_effect=AssertionError("replayed rejected order"))
+        assert restarted.recover_pending()["status"] == "ok"
+        assert restarted.process(raw)["duplicate"]
+        restarted.adapter.place_order.assert_not_called()
+        feedback = CommandFeedback(restarted)
+        feedback.refresh()
+        order, = feedback.rejections()
+        assert order["command_id"] == raw["id"]
+        assert order["status"] == "REJECTED" and order["filled_quantity"] == 0
+        assert "40009" in order["message"]
+    finally:
+        restarted.close()
+
+
+def test_legacy_timed_auth_denial_cannot_be_submitted_again(runner):
+    raw = payload(time_in_force="ioc")
+    with patch("requests.request", return_value=response(403, "40009", "Access denied")):
+        runner.process(raw)
+    db = runner.journal.db
+    with db:
+        record = json.loads(db.execute("SELECT record FROM timed_cancellations").fetchone()[0])
+        record["state"] = "authentication_rejected"
+        db.execute("UPDATE timed_cancellations SET record=?,state='authentication_rejected'",
+                   (json.dumps(record),))
+        db.execute("DELETE FROM commands WHERE id=?", (raw["id"],))
+    with patch.object(runner.adapter, "place_order") as place:
+        assert runner.process(raw)["status"] == "rejected"
+        place.assert_not_called()

@@ -76,7 +76,7 @@ def _outcome(broker, states):
 def _complete_timed(journal, scope, record, detail, state):
     identity = record["command_id"]
     ioc = record.get("requested_time_in_force") == "ioc"
-    with (ioc_lock(journal, scope) if ioc else nullcontext()):
+    with (ioc_lock(journal, scope, identity) if ioc else nullcontext()):
         if ioc and identity in _conflicting_tickets(journal, scope):
             return False
         current, = journal.db.execute(

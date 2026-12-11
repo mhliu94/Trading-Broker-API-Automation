@@ -96,3 +96,97 @@ def test_manual_id_after_missing_reply_starts_new_deadline(tmp_path):
         assert r.recover_verified_ioc(pending["command_id"])["terminal_confirmed"]
         assert len(calls) == 1 and calls[0] >= linked["ioc_cancel_due_at"] - .005
     finally:r.close()
+
+
+def test_independent_and_transfer_timers_share_ten_slots(tmp_path, monkeypatch):
+    runner = Runner("bitget", config(), True, tmp_path / "orders.sqlite3")
+    runner.start_ioc_timers()
+    runner.adapter._stock_instrument = Mock(return_value=instrument()["list"][0])
+    from concurrent.futures import FIRST_COMPLETED, wait
+    from threading import Barrier
+
+    placed, settled = [], []
+    started = Barrier(11, timeout=5)
+    release_first, release_rest = Event(), Event()
+
+    def place(command):
+        placed.append(command["id"])
+        return {"orderId": "ticket-" + command["id"]}
+
+    def finish(adapter, broker, journal, scope, record, **kw):
+        if record["command_id"] != "order-10":
+            started.wait()
+            gate = release_first if record["command_id"] == "order-0" else release_rest
+            assert gate.wait(5)
+        settled.append(record["command_id"])
+        result = timed_cancel._result(record, "no_action", terminal_confirmed=True)
+        record["result"] = result
+        timed_cancel._save(journal, scope, record, "complete")
+        return result
+
+    def capacity_wait(jobs, *, return_when):
+        assert len(jobs) == len(placed) == 10
+        assert return_when == FIRST_COMPLETED
+        release_first.set()
+        return wait(jobs, timeout=3, return_when=return_when)
+
+    monkeypatch.setattr(runner.adapter, "place_order", place)
+    monkeypatch.setattr(timed_cancel, "_finish_pending", finish)
+    monkeypatch.setattr("common.runner.wait", capacity_wait)
+    try:
+        for i in range(11):
+            if i == 10:
+                started.wait()
+                assert len(placed) == 10
+            command = payload(id=f"order-{i}", trading_mode="T" if i else "G",
+                              ioc_cancel_after_ms=5000 if i % 2 else 0)
+            receipt = runner.process(command)
+            assert receipt["data"]["completion_pending"]
+            assert runner.process(command)["duplicate"]
+        assert release_first.is_set()
+    finally:
+        release_first.set()
+        release_rest.set()
+        runner.close()
+    assert len(placed) == len(settled) == 11
+    assert sorted(placed) == sorted(settled)
+
+
+def test_early_monitor_claim_keeps_the_transfer_consumer_free(tmp_path, monkeypatch):
+    from threading import current_thread
+
+    runner = Runner("bitget", config(), True, tmp_path / "orders.sqlite3")
+    runner.start_ioc_timers()
+    runner.adapter._stock_instrument = Mock(return_value=instrument()["list"][0])
+    intake = current_thread()
+    completed = []
+
+    def place(command):
+        # The monitor has persisted the exact ticket while the submit was in flight.
+        row = runner.journal.db.execute(
+            "SELECT record FROM timed_cancellations WHERE scope=? AND command_id=?",
+            (runner.scope, command["id"])).fetchone()
+        import json
+        record = json.loads(row[0])
+        record["order_id"] = "accepted-id"
+        timed_cancel._save(runner.journal, runner.scope, record, "cancel_pending")
+        return {"orderId": "accepted-id"}
+
+    def finish(adapter, broker, journal, scope, record, **kw):
+        assert current_thread() is not intake
+        completed.append(record["order_id"])
+        result = timed_cancel._result(record, "no_action", terminal_confirmed=True)
+        record["result"] = result
+        timed_cancel._save(journal, scope, record, "complete")
+        return result
+
+    monkeypatch.setattr(runner.adapter, "place_order", place)
+    monkeypatch.setattr(timed_cancel, "_finish_pending", finish)
+    request = payload(trading_mode="T", ioc_cancel_after_ms=5000)
+    try:
+        assert runner.process(request)["data"]["completion_pending"]
+        runner.drain_iocs()
+        assert runner.process(request)["data"]["submission"] == {"orderId": "accepted-id"}
+        assert completed == ["accepted-id"]
+    finally:
+        runner.close()

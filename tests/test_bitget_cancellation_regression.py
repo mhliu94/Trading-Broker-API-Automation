@@ -238,3 +238,13 @@ def test_discovery_authentication_failure_still_stops_intake(runner, monkeypatch
     consumer.commit.assert_not_called()
     health = json.loads(runner.journal_path.with_suffix(".status.json").read_text())
     assert health["status"] == "authentication_required"
+
+
+def test_auth_failure_keeps_the_original_bitget_cancellation_reserved(runner):
+    runner.adapter._request = Mock(side_effect=AuthenticationError("Access denied", no_submission=True))
+    request = cancel_command()
+    result = runner.process(request)
+    assert result["status"] == "authentication_required"
+    assert runner.journal.unresolved(runner.scope)[0]["id"] == request["id"]
+    assert runner.process(request)["duplicate"]
+    runner.adapter._request.assert_called_once()

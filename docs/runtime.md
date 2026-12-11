@@ -95,7 +95,7 @@ Live worker startup recovers known timed orders before intake. Durable terminal 
 
 The tool records the operator’s reviewed evidence. With `--execute`, recording `found` for a previously unidentified IOC starts the exact-ticket cancellation workflow. Recovery verifies the ticket before sending its first cancellation and retains any prior uncertain cancellation for reconciliation.
 
-A transport-authentication refusal that proves no submission was accepted releases only that safe submission reservation. The worker stops without committing the input so credentials can be repaired and the worker explicitly restarted; normal staleness checks still apply. Timeouts, server failures, or authentication problems after an accepted submission never receive this retry permission. They remain unresolved. Snapshots also stop intake on authentication failures rather than presenting stale account data as current.
+Bitget records an authentication refusal that proves no placement was accepted as a final rejection. The listener stages order-status feedback and commits the input before stopping for credential repair. Redelivery returns the recorded rejection. Other adapters can release a reservation on a proven pre-acceptance authentication refusal and leave the input uncommitted for credential repair. Timeouts, server failures, or authentication problems after an accepted submission never receive this retry permission. They remain unresolved. Snapshots also stop intake on authentication failures rather than presenting stale account data as current.
 
 ## Deployment boundary
 

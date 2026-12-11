@@ -15,7 +15,8 @@ import time
 from urllib.parse import quote, urlencode
 
 from .cancellation import _send as send_confirmed_cancel, TS_CLOSED, LONG_CLOSED, TS_OPEN, LONG_OPEN, ALPACA_OPEN
-from .errors import AuthenticationError, BrokerError, CommandError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, rejection_details
+from .errors import (AuthenticationError, BrokerError, CommandError, ConfigurationError,
+                     OutcomeUnknown, RequestRejected, UnsupportedOrder, rejection_details)
 from .journal import encoded
 from .equity_scope import require_us_equity, us_stock_symbol
 
@@ -74,7 +75,10 @@ def prepare(adapter, broker, command):
         if command.get("auction_intent"):
             raise UnsupportedOrder("Timed cancellation cannot preserve LULD reopening-auction intent")
         delay_key = "ioc_cancel_after_seconds" if ioc else "cancel_after_seconds"
-        delay = _seconds(adapter.config.get(delay_key, 1), delay_key, 300)
+        if ioc and "ioc_cancel_after_ms" in command:
+            delay = converted.pop("ioc_cancel_after_ms") / 1000
+        else:
+            delay = _seconds(adapter.config.get(delay_key, 1), delay_key, 300)
         _delays(adapter)
         tif = "day"
         converted["time_in_force"] = tif
@@ -443,7 +447,7 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     return _poll(adapter, broker, journal, scope, record)
 
 
-def execute(adapter, broker, command, journal, scope):
+def execute(adapter, broker, command, journal, scope, *, managed=(), defer_ioc=False):
     """Submit once, then request cancellation at the deadline and confirm detail."""
     converted, plan = prepare(adapter, broker, command)
     if not plan["enabled"]:
@@ -460,11 +464,14 @@ def execute(adapter, broker, command, journal, scope):
             return {**previous["result"], "duplicate": True}
         if previous["state"] != "authentication_rejected":
             raise OutcomeUnknown("This timed order already dispatched; use recovery, never resubmit")
-        # A prior HTTP authentication refusal proves the order was not accepted.
-        # This is the sole retryable submission state, after credentials repair.
+        if broker == "bitget":
+            # Older workers could release the outer command reservation. The
+            # durable IOC refusal still belongs to this exact command.
+            raise RequestRejected("Bitget previously refused this order during authentication")
+        # Other adapters retain their credential-repair policy.
         with journal.db:
             journal.db.execute("DELETE FROM timed_cancellations WHERE scope=? AND command_id=?", (scope, identity))
-    if unresolved(journal, scope):
+    if any(row["command_id"] not in managed for row in unresolved(journal, scope)):
         raise OutcomeUnknown("An earlier timed order requires recovery or reconciliation before new submissions")
     dispatch_at = time.time()
     record = {"command_id": identity, "broker": broker, "command": converted, "request": plan["request"],
@@ -472,6 +479,8 @@ def execute(adapter, broker, command, journal, scope):
               "requested_time_in_force": plan["requested_time_in_force"],
               "dispatch_at": dispatch_at, "cancel_after_seconds": plan["cancel_after_seconds"],
               "deadline_at": None if plan["requested_time_in_force"] == "ioc" else dispatch_at + plan["cancel_after_seconds"]}
+    if defer_ioc and plan["requested_time_in_force"] == "ioc":
+        record["background_ioc"] = True
     with journal.db:
         journal.db.execute("INSERT INTO timed_cancellations VALUES (?,?,?,?,?,?)",
                            (scope, identity, broker, digest, record["state"], encoded(record)))
@@ -489,6 +498,24 @@ def execute(adapter, broker, command, journal, scope):
             known_at = time.time()
             with journal.db:
                 remember_ioc_ticket(journal.db, scope, identity, ticket, known_at)
+                if defer_ioc:
+                    proof = journal.db.execute(
+                        "SELECT order_id,known_at,conflict FROM ioc_ticket_clocks WHERE scope=? AND command_id=?",
+                        (scope, identity)).fetchone()
+                    if proof[0] == ticket and not proof[2]:
+                        record.update(submission=response, order_id=ticket, accepted_at=proof[1],
+                                      deadline_at=proof[1] + record["cancel_after_seconds"],
+                                      state="cancel_pending")
+                        # An independent observer may already own the ticket.
+                        # Never overwrite its dispatch marker or terminal result.
+                        journal.db.execute(
+                            "UPDATE timed_cancellations SET record=?,state='cancel_pending' "
+                            "WHERE scope=? AND command_id=? AND state='submission_pending'",
+                            (encoded(record), scope, identity))
+                        # If the monitor already claimed the ticket, join its
+                        # per-order lock on a timer thread, never on intake.
+                        return _result(record, "submitted", terminal_confirmed=False,
+                                       completion_pending=True)
         return drive_verified_ioc(adapter, broker, journal, scope, identity, response=response, error=error)
     if error is not None:
         return _submission_failure(journal, scope, record, error)
@@ -506,6 +533,11 @@ def _submission_failure(journal, scope, record, exc):
         raise exc
     if isinstance(exc, AuthenticationError):
         record["authentication_error"] = True
+        if exc.no_submission and record["broker"] == "bitget":
+            record["result"] = _result(record, "rejected", terminal_confirmed=False,
+                                       submission_outcome="not_submitted", message=str(exc))
+            _save(journal, scope, record, "complete")
+            raise exc
         if exc.no_submission:
             record["result"] = _result(record, "cancel_rejected", terminal_confirmed=False,
                                         message="Authentication rejected the submission before acceptance.")
@@ -519,15 +551,16 @@ def _submission_failure(journal, scope, record, exc):
     return result
 
 
-def ioc_lock(journal, scope):
+def ioc_lock(journal, scope, identity):
     from .locking import operation_lock
-    lock_key = hashlib.sha256(scope.encode()).hexdigest()[:16]
+    # Reconciliation and the timer must serialize on the same ticket.
+    lock_key = hashlib.sha256(encoded([scope, identity]).encode()).hexdigest()[:32]
     return operation_lock(journal.path.with_suffix("." + lock_key + ".ioc.lock"), timeout=300)
 
 
 def drive_verified_ioc(adapter, broker, journal, scope, identity, *, response=None, error=None):
     """One cancellation owner across submit replies, status observers and operator links."""
-    with ioc_lock(journal, scope):
+    with ioc_lock(journal, scope, identity):
         found = journal.db.execute("SELECT record FROM timed_cancellations WHERE scope=? AND command_id=?",
                                    (scope, identity)).fetchone()
         if found is None:
