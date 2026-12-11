@@ -4,7 +4,7 @@ import math
 import time
 from pathlib import Path
 from .commands import normalize, validate_age
-from .errors import AuthenticationError, BrokerError, CancellationDiscoveryError, CommandError, ConfigurationError, OutcomeUnknown, RequestRejected, UnsupportedOrder
+from .errors import AuthenticationError, BrokerError, CancellationDiscoveryError, CommandError, ConfigurationError, UnsupportedOrder, rejection_details
 from .journal import Journal
 from .locking import operation_lock
 from .registry import adapter_for
@@ -48,28 +48,11 @@ class Runner:
                 return {"status": "reconciliation_required" if outstanding else "ok",
                         "broker": self.broker, "data": data, "orders_replayed": False}
             from .timed_cancel import recover
-            import json
+            from .reconciliation import finish_recovered_commands
             results = recover(self.adapter, self.broker, self.journal, self.scope)
-            waiting = {row["id"] for row in self.journal.unresolved(self.scope)}
-            # A crash can occur after the timed workflow persisted terminal
-            # evidence but before the outer command result was committed.
-            completed = self.journal.db.execute(
-                "SELECT command_id,record FROM timed_cancellations WHERE scope=? AND state='complete'",
-                (self.scope,)).fetchall()
-            for command_id, raw in completed:
-                if command_id not in waiting:
-                    continue
-                record = json.loads(raw)
-                outcome = record.get("result", {})
-                if outcome.get("terminal_confirmed") and record.get("order_id"):
-                    self.journal.reconcile(self.scope, command_id, "found",
-                        "Durable timed-cancellation record contains exact broker terminal-state confirmation",
-                        record["order_id"])
-                elif outcome.get("submission_outcome") == "not_submitted" and not record.get("order_id"):
-                    self.journal.reconcile(self.scope, command_id, "not_submitted",
-                        "Durable timed workflow contains verified request rejection before acceptance; " + str(outcome.get("message", "")))
+            finish_recovered_commands(self.journal, self.scope)
             outstanding = self.unresolved_timed()
-            return {"status": "reconciliation_required" if outstanding else "ok",
+            return {"status": "reconciliation_required" if outstanding or self.journal.unresolved(self.scope) else "ok",
                     "broker": self.broker, "results": results, "unresolved": outstanding,
                     "orders_replayed": False}
 
@@ -77,7 +60,14 @@ class Runner:
         from .timed_cancel import drive_verified_ioc
         if not self.execute or not self.lock_path or not self.journal:
             raise ConfigurationError("Exact-ticket recovery requires the original live journal")
-        return drive_verified_ioc(self.adapter, self.broker, self.journal, self.scope, command_id)
+        result = drive_verified_ioc(self.adapter, self.broker, self.journal, self.scope, command_id)
+        if result.get("terminal_confirmed") and self.journal.db.execute(
+            "SELECT 1 FROM commands WHERE scope=? AND id=? AND state='unknown'", (self.scope, command_id)
+        ).fetchone():
+            from .reconciliation import finish_recovered_commands
+            with operation_lock(self.lock_path, timeout=float(self.config.get("lock_timeout_seconds", 30))):
+                finish_recovered_commands(self.journal, self.scope)
+        return result
 
     def process(self, payload, message_id=None, kafka_timestamp_ms=None, require_account=False):
         if self.execute and self.lock_path:
@@ -86,10 +76,10 @@ class Runner:
         return self._process(payload, message_id, kafka_timestamp_ms, require_account)
 
     def reconcile_pending(self):
-        """Read exact Bitget order references and persist terminal evidence."""
-        if not self.execute or self.broker != "bitget" or not self.journal or not self.lock_path:
-            raise ConfigurationError("Automatic reconciliation requires a live Bitget journal")
-        from bitget.reconciliation import reconcile
+        """Read exact direct-adapter order references and persist terminal evidence."""
+        if not self.execute or self.broker == "zhuorui" or not self.journal or not self.lock_path:
+            raise ConfigurationError("Automatic reconciliation requires a live direct-adapter journal")
+        from .reconciliation import reconcile
         with operation_lock(self.lock_path, timeout=float(self.config.get("lock_timeout_seconds", 30))):
             return reconcile(self)
 
@@ -99,7 +89,7 @@ class Runner:
         Called only when process raised before dispatch. Existing journal rows
         (including pending writes and ID conflicts) can never be overwritten.
         """
-        if (self.broker != 'bitget' or not self.execute or not self.journal
+        if (self.broker == 'zhuorui' or not self.execute or not self.journal
                 or not isinstance(exc, (CommandError, ConfigurationError, UnsupportedOrder))):
             return None
         try:
@@ -108,7 +98,7 @@ class Runner:
             return None
         if command is None or command.get('action') != 'place_order':
             return None
-        from bitget.feedback import command_time
+        from .feedback import command_time
         result = {'id': command['id'], 'broker': self.broker, 'action': 'place_order',
                   'status': 'rejected', 'submission_outcome': 'not_submitted',
                   'requests_sent': 0, 'error_type': type(exc).__name__, 'error': str(exc),
@@ -163,6 +153,7 @@ class Runner:
         elif action == "capabilities":
             data = self.adapter.capabilities()
             data["runtime"] = {"cancel_order": True, "cancel_open_orders": True,
+                "symbol_scoped_cancel_open_orders": self.broker != "zhuorui",
                 "persistent_trading_control": True, "account_order_snapshots": True,
                 "fok_policy": self.config.get("fok_policy", "native"),
                 "timed_cancel_requires_opt_in": True,
@@ -240,6 +231,8 @@ class Runner:
                     result["status"] = "unknown"
             if action in {"cancel_order", "cancel_open_orders"}:
                 result["status"] = {"cancel_requested":"cancel_requested", "no_action":"ok", "cancel_rejected":"rejected", "outcome_unknown":"unknown"}.get(data.get("status"), "unknown")
+                if data.get("authentication_required"):
+                    result["authentication_required"] = True
             if command.get("auction_intent"):
                 result["auction_intent"] = command["auction_intent"]
                 result["auction_participation_confirmed"] = False
@@ -256,20 +249,20 @@ class Runner:
             if isinstance(exc, CancellationDiscoveryError) or (
                     isinstance(exc, CommandError) and mutation and not dispatch_started):
                 result.update(submission_outcome="not_submitted", requests_sent=0)
-            if isinstance(exc, RequestRejected) and mutation:
-                result.update(status="rejected", submission_outcome="not_submitted", requests_sent=exc.requests_sent,
-                              broker_error_code=exc.code, http_status=exc.http_status)
+            rejection = rejection_details(exc)
+            if rejection and mutation:
+                result.update(status="rejected", **rejection)
             if isinstance(exc,AuthenticationError):
                 result["status"]="authentication_required"
-                if action=="place_order" and exc.no_submission and self.journal:
+                if action in {"place_order", "cancel_order", "cancel_open_orders"} and exc.no_submission and self.journal:
                     self.journal.release_unaccepted_auth(self.scope,command["id"])
                     result["submission_outcome"]="not_submitted"
                     journal_order=False
                 elif mutation:
                     result["submission_outcome"]="unknown"
         if journal_order:
-            if self.broker == 'bitget' and action == 'place_order':
-                from bitget.feedback import command_time
+            if self.broker != 'zhuorui' and action == 'place_order':
+                from .feedback import command_time
                 result['feedback_created_at'] = command_time(payload, kafka_timestamp_ms)
                 result.setdefault('observed_at', iso_utc(datetime.now(timezone.utc)))
             self.journal.finish(self.scope, command["id"], result)

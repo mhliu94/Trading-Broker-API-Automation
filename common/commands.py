@@ -79,7 +79,7 @@ def alias(payload, keys, convert=text, default=None):
 
 
 def targets(payload, broker, routing, require_account=False):
-    if "broker" in payload and token(payload["broker"]) != broker:
+    if "broker" in payload and text(payload["broker"]).lower() != broker and token(payload["broker"]) != broker:
         return False
     account_values = [text(payload[k]) for k in ACCOUNT_KEYS if payload.get(k) is not None]
     num_values = [text(payload[k]) for k in NUM_KEYS if payload.get(k) is not None]
@@ -138,14 +138,16 @@ def normalize(payload, broker, config, message_id=None, require_account=False):
             result["trading_enabled"] = enabled
         else:
             reference = alias(payload, ORDER_REFERENCE_KEYS)
-            symbol = alias(payload, ("symbol", "ticker", "code"), lambda v: us_stock_symbol(text(v), qualified=broker in {"bitget", "longbridge"}))
+            symbol = alias(payload, SYMBOL_KEYS, lambda v: us_stock_symbol(text(v), qualified=broker in {"bitget", "longbridge"}))
+            if symbol is None and any(key in payload for key in SYMBOL_KEYS):
+                raise CommandError("A supplied cancellation symbol must identify a US stock")
             if result["action"] == "cancel_order" and reference is None:
                 raise CommandError("cancel_order requires an explicit broker order_id")
             if result["action"] == "cancel_open_orders":
                 if reference is not None:
                     raise CommandError("cancel_open_orders does not accept order_id; use cancel_order")
-                if symbol is not None and broker != "bitget":
-                    raise CommandError("cancel_open_orders targets the configured account; omit symbol and order_id")
+                if symbol is not None and broker == "zhuorui":
+                    raise CommandError("The Zhuorui bridge supports only account-wide cancel_open_orders")
             if reference is not None:
                 result["order_id"] = reference
             if symbol is not None:

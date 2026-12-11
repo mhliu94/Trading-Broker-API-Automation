@@ -9,6 +9,7 @@ than becoming a zero balance, zero fill, or a fabricated price.
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import math
+import re
 import time
 from urllib.parse import urlencode
 
@@ -126,8 +127,13 @@ def _longbridge_account(adapter):
 def _webull_account(adapter):
     account = adapter._account_id()
     balance = adapter._call(adapter._client().account_v2.get_account_balance, account_id=account)
-    positions = _rows(adapter.positions(), "Webull positions")
-    if not isinstance(balance, dict):
+    positions = adapter.positions()
+    if isinstance(positions, dict):
+        if positions.get("account_id", account) != account:
+            raise BrokerError("Webull position list belongs to another account")
+        positions = next((positions[key] for key in ("data", "positions") if isinstance(positions.get(key), list)), None)
+    positions = _rows(positions, "Webull positions")
+    if not isinstance(balance, dict) or balance.get("account_id", account) != account:
         raise BrokerError("Unexpected Webull balance response")
     cash = {}
     for row in _rows(balance.get("account_currency_assets"), "Webull currency balances"):
@@ -141,6 +147,8 @@ def _webull_account(adapter):
         raise BrokerError("Webull omitted per-currency cash balances")
     mapped = []
     for row in positions:
+        if row.get("account_id", account) != account:
+            raise BrokerError("Webull position belongs to another account")
         item = {"symbol": _symbol("webull", row.get("symbol")),
                 "qty": _number(row.get("quantity"), "position quantity"),
                 "avg_price": _number(row.get("cost_price"), "position cost"),
@@ -178,7 +186,8 @@ _LB_STATUS = {
     "PartialWithdrawal": "CANCELED", "RejectedStatus": "REJECTED", "ExpiredStatus": "EXPIRED",
 }
 _WB_STATUS = {"PENDING": "PENDING_NEW", "SUBMITTED": "NEW", "CANCELLED": "CANCELED",
-              "FILLED": "FILLED", "FAILED": "REJECTED", "PARTIAL_FILLED": "PARTIALLY_FILLED"}
+              "FILLED": "FILLED", "FAILED": "REJECTED", "REJECTED": "REJECTED", "EXPIRED": "EXPIRED",
+              "PENDING_CANCEL": "PENDING_CANCEL", "PARTIAL_FILLED": "PARTIALLY_FILLED", "PARTIAL FILLED": "PARTIALLY_FILLED"}
 
 
 def map_order(broker, row, observed_at):
@@ -233,6 +242,14 @@ def map_order(broker, row, observed_at):
     for field in ("client_order_id", "time_in_force"):
         if row.get(field):
             result[field] = _text(row[field], field)
+    if broker == "longbridge":
+        request_id = row.get("client_request_id")
+        tag = re.fullmatch(r"cmd:([0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
+                           str(row.get("remark", "")))
+        if tag and request_id and tag[1] != request_id:
+            raise BrokerError("Longbridge remark conflicts with its client request ID")
+        if tag or request_id:
+            result["client_order_id"] = _text(request_id or tag[1], "client request ID")
     if row.get("msg"):
         result["message"] += "; " + str(row["msg"])
     result["message"] = result["message"][:2000]
@@ -269,13 +286,16 @@ def collect_orders(adapter, broker, start, end, errors=None):
                     time.sleep(float(adapter.config.get("query_interval", 1.1)))
                     group = adapter._call(adapter._client().order_v3.get_order_detail,
                                           account_id=adapter._account_id(), client_order_id=client_id)
-                    if not isinstance(group, dict):
+                    if not isinstance(group, dict) or group.get("account_id", adapter._account_id()) != adapter._account_id():
                         raise BrokerError("Unexpected Webull order detail")
                     matches = [item for item in _rows(group.get("orders"), "Webull order detail")
                                if str(item.get("order_id")) == str(row.get("order_id"))]
                     if len(matches) != 1:
                         raise BrokerError("Webull detail did not identify exactly one requested order")
                     detail = matches[0]
+                    if (detail.get("account_id", adapter._account_id()) != adapter._account_id()
+                            or detail.get("client_order_id", client_id) != client_id):
+                        raise BrokerError("Webull detail belongs to another account or client order")
                 else:
                     raise BrokerError("No Asia order mapping for this broker")
                 if not isinstance(detail, dict) or str(detail.get("order_id")) != str(row.get("order_id")):

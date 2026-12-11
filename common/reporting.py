@@ -6,8 +6,12 @@ import sqlite3
 import time
 from .holdings_timer import HoldingsTimer, PositionProjection, TERMINAL
 from .errors import AuthenticationError, BrokerError, ConfigurationError
+from .feedback import CommandFeedback
+from .journal import Journal
 from .locking import operation_lock
-from .snapshots import collect_account, collect_orders
+from .registry import adapter_for
+from .snapshots import collect_account, collect_orders, map_order
+from .timed_cancel import read_order_detail
 from .utils import today_window, iso_utc, parse_time
 
 
@@ -18,6 +22,7 @@ class RuntimeSnapshots:
         self.timers = []
         self.prior_orders = {}
         self.discover_at = 0
+        self.missing_cursor = 0
 
     def _older_orders(self, runner, zone, start, errors):
         """Track GTC tickets by their creation window until a broker terminal event."""
@@ -61,13 +66,36 @@ class RuntimeSnapshots:
                         self.prior_orders.pop(row["order_id"])
         return found
 
+    def _missing_order(self, runner, observed, errors):
+        seen = {row["order_id"] for row in observed}
+        missing = [row for row in self.positions.working_orders() if row["order_id"] not in seen]
+        if not missing:
+            return []
+        # Bound additional broker traffic and rotate past unavailable tickets.
+        previous = missing[self.missing_cursor % len(missing)]
+        self.missing_cursor += 1
+        identity = previous["order_id"]
+        try:
+            raw, _ = read_order_detail(runner.adapter, runner.broker, identity, previous.get("client_order_id"))
+            current = map_order(runner.broker, raw, datetime.now(timezone.utc))
+            if (current["order_id"] != identity or current["symbol"] != previous["symbol"]
+                    or parse_time(current["created_at"]) != parse_time(previous["created_at"])):
+                raise BrokerError("Detail differs from the tracked stock order")
+            return [current]
+        except AuthenticationError:
+            raise
+        except Exception as error:
+            errors.append({"component": "working_order_detail", "order_id": identity, "error_type": type(error).__name__})
+            return []
+
     def _guard(self):
         if self.runner.lock_path:
             return operation_lock(self.runner.lock_path, float(self.runner.config.get("lock_timeout_seconds", 30)))
         return nullcontext()
 
-    def _report_runner(self, db):
+    def _report_runner(self, db, adapter):
         runner = copy(self.runner)
+        runner.adapter = adapter
         if db is not None:
             runner.journal = copy(self.runner.journal)
             runner.journal.db = db
@@ -81,10 +109,21 @@ class RuntimeSnapshots:
     def start(self, interval, error):
         self.positions.observe(self.publisher.known_orders())
         self.publisher.allow_prior_orders = True
+        independent = self.runner.broker not in {"bitget", "zhuorui"}
+
+        def read_client():
+            if not independent:
+                return self.runner.adapter
+            if self.runner.broker == "tradestation":
+                return self.runner.adapter.reporting_client()
+            return adapter_for(self.runner.broker, self.runner.config)
+
+        account_client, order_client = read_client(), read_client()
+
         def account_tick():
             token = self.positions.begin()
-            with self._connection() as db, self._guard():
-                runner = self._report_runner(db)
+            with self._connection() as db, (nullcontext() if independent else self._guard()):
+                runner = self._report_runner(db, account_client)
                 account = collect_account(runner.adapter, runner.broker)
                 routing = self._routing()
                 for key, value in routing.items():
@@ -95,12 +134,19 @@ class RuntimeSnapshots:
 
         def order_tick():
             with self._connection() as db:
-                report = self._refresh("order_poll", runner=self._report_runner(db), account_read=False)
+                report = self._refresh("order_poll", runner=self._report_runner(db, order_client),
+                                       account_read=False, independent=independent)
             for item in report.get("errors", []):
                 if item.get("error_type") == "AuthenticationError":
                     raise AuthenticationError("Broker order poll requires authentication")
+            if report["errors"] or report.get("order_publication", {}).get("failed"):
+                components = {item["component"] for item in report["errors"]}
+                if report.get("order_publication", {}).get("failed"):
+                    components.add("order_delivery")
+                raise BrokerError("Order poll failed for " + ", ".join(sorted(components)))
 
-        self.timers = [HoldingsTimer(account_tick, interval, error), HoldingsTimer(order_tick, 1, error)]
+        self.timers = [HoldingsTimer(account_tick, interval, error),
+                       HoldingsTimer(order_tick, self.runner.config.get("order_poll_seconds", 1), error)]
         self.timers[0].start(wait_initial=True)
         self.timers[1].start()
 
@@ -119,7 +165,7 @@ class RuntimeSnapshots:
         if routing.get("account_num_id") is not None:result["account_num_id"]=routing["account_num_id"]
         return result
 
-    def _refresh(self, trigger, command_id=None, *, runner=None, account_read=True):
+    def _refresh(self, trigger, command_id=None, *, runner=None, account_read=True, independent=False):
         runner=runner or self.runner; routing=self._routing()
         report={"event":"snapshot_refresh","broker":runner.broker,"trigger":trigger,"command_id":command_id,"errors":[]}
         if account_read:
@@ -136,32 +182,54 @@ class RuntimeSnapshots:
                 report["account_published"]=False
                 report["errors"].append({"component":"account","error_type":type(exc).__name__,"error":str(exc) if isinstance(exc,BrokerError) else "Account snapshot failed"})
         rows=[]
+        feedback = None
+        feedback_loaded = False
+        if runner.broker != "zhuorui" and isinstance(getattr(runner, "journal", None), Journal):
+            feedback = CommandFeedback(runner)
+            if independent:
+                feedback.ticket_verified = runner.recover_verified_ioc
+            self.publisher.allow_prior_orders = True
+
+        def routed(orders):
+            nonlocal feedback_loaded
+            batch = []
+            for order in orders:
+                if any(key in order and order[key] != value for key, value in routing.items()):
+                    raise BrokerError("Order snapshot routing mismatch")
+                batch.append({**order, **routing, "schema_version": 1})
+            if feedback:
+                # Read the journal after the broker read. A command may have been
+                # reserved while the history request was in flight.
+                if not feedback_loaded:
+                    feedback.refresh()
+                    feedback_loaded = True
+                return feedback.correlate_batch(batch, report["errors"], datetime.now(timezone.utc))
+            return batch
+
         try:
             zone=runner.config.get("timezone","America/New_York")
             start,end=today_window(zone)
             mapping_errors=[]
-            with (self._guard() if not account_read else nullcontext()):
-                orders=collect_orders(runner.adapter,runner.broker,start,end,errors=mapping_errors)
+            with (self._guard() if not account_read and not independent else nullcontext()):
+                rows = routed(collect_orders(runner.adapter,runner.broker,start,end,errors=mapping_errors))
                 if not account_read:
-                    orders.extend(self._older_orders(runner,zone,start,mapping_errors))
+                    older = self._older_orders(runner,zone,start,mapping_errors)
+                    if older:
+                        rows.extend(routed(older))
+                    if independent:
+                        rows.extend(routed(self._missing_order(runner, rows, mapping_errors)))
             report["errors"].extend({"component":"order_mapping",**error} for error in mapping_errors)
             if today_window(zone)!=(start,end):raise BrokerError("Order query crossed local midnight; retrying on next refresh")
-            for order in orders:
-                for key,value in routing.items():
-                    if key in order and order[key]!=value:raise BrokerError("Order snapshot routing mismatch")
-                rows.append({**order,**routing,"schema_version":1})
         except Exception as exc:
             # No inferred cancellation for absent/malformed orders. Already
             # durable today's pending snapshots still retry independently below.
             rows=[]
             report["errors"].append({"component":"orders","error_type":type(exc).__name__,"error":str(exc) if isinstance(exc,BrokerError) else "Order snapshots failed"})
         try:
-            if runner.broker == 'bitget':
-                from bitget.feedback import CommandFeedback
-                feedback = CommandFeedback(runner)
-                feedback.refresh()
-                rows = [feedback.correlate(row) for row in rows] + feedback.rejections()
-                self.publisher.allow_prior_orders = True
+            if feedback:
+                if not feedback_loaded:
+                    feedback.refresh()
+                rows.extend(feedback.rejections())
             try:
                 self.positions.observe(rows)
             except Exception as error:

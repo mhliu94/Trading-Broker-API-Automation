@@ -1,4 +1,8 @@
 {
+  "state_dir": ".state",
+  "routing": {"account_id": "", "account_num_id": null},
+  "ioc_policy": "timed_cancel",
+  "ioc_cancel_after_seconds": 1,
   "access_token": "${ROBINHOOD_ACCESS_TOKEN}",
   "account_number": "${ROBINHOOD_ACCOUNT_NUMBER}",
   "timezone": "America/New_York",

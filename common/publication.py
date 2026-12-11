@@ -18,6 +18,7 @@ import threading
 from zoneinfo import ZoneInfo
 
 from .errors import BrokerError, ConfigurationError
+from .holdings_timer import TERMINAL
 
 
 class PublicationError(BrokerError):
@@ -207,8 +208,7 @@ class SnapshotPublisher:
         with self._thread_lock, self.path.with_suffix(self.path.suffix + ".lock").open("a+b") as handle:
             if os.name == "nt":
                 import msvcrt
-                handle.seek(0)
-                if not handle.read(1):
+                if os.fstat(handle.fileno()).st_size == 0:
                     handle.write(b"0")
                     handle.flush()
                 handle.seek(0)
@@ -398,6 +398,10 @@ class SnapshotPublisher:
                         raise PublicationError("Existing pending snapshot prevents replacing this order")
                     if previous is not None and previous["created_at"] != snapshot["created_at"]:
                         raise PublicationError("Order created_at changed for an existing order_id")
+                    if previous and (snapshot["filled_quantity"] < previous["filled_quantity"]
+                                     or previous["status"] in TERMINAL and snapshot["status"] not in TERMINAL):
+                        result["skipped"] += 1
+                        continue
                     changed = previous is None or _state(previous) != _state(snapshot)
                     if not changed and (not self.republish_on_restart or identifier in self._seen):
                         result["skipped"] += 1

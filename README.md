@@ -31,6 +31,22 @@ cp config.example.json config.json
 
 Fill only the broker entries you use. `${ENV_VARIABLE}` values resolve from the environment, and only the selected broker's placeholders are required. Read each broker's README for its authentication format. Use a separate config for each account when running multiple accounts at one broker.
 
+### Preparing a future account
+
+For Longbridge, Robinhood, Alpaca, TradeStation or Webull, copy the top-level `config.example.json` into a private directory for that account as `config.json`. The examples leave trading disabled and routing unassigned.
+
+1. In the selected broker entry, set `routing.account_id` and `routing.account_num_id` from the account’s Nextgen directory entry. Supply the broker’s own account identifier and credential environment variables as described in its guide.
+2. Give `journal_account` a permanent, unique label for this account and its paper or live environment. The example’s `state_dir` is relative to that config. Separate account directories keep their command journal, publication history, health and stop files together. Existing configs that omit `state_dir` use the original repository `.state` directory.
+3. Preview the commands with the account’s config. These examples run offline.
+
+```bash
+python longbridge/limit_order.py --config accounts/first/config.json --id preview-ioc \
+  --symbol AAPL --side buy --quantity 1 --limit-price 100 --time-in-force ioc
+python longbridge/cancel_open_orders.py --config accounts/first/config.json --id preview-cancel --symbol AAPL
+```
+
+Once the account is provisioned, use `positions.py --execute` and `orders_today.py --execute` with that config to verify the broker connection and identity. Robinhood also has `discover_tools.py` for authenticated schema discovery. Run one listener per account and use the same config for journal and status commands. [Runtime operations](docs/runtime.md)
+
 Set application `routing.account_id`/`account_num_id` to your Kafka producer's account labels. Broker account IDs remain separate broker-specific fields. Set `journal_account` to a permanent label identifying the exact account, product and paper/live environment. Preserve that label and `.state/` across restarts and credential rotation. The old crypto products must not reuse the same journal identity as the new Stock+/Robinhood stock accounts.
 
 For the five Bitget accounts on separate servers, use each server's own
@@ -73,9 +89,9 @@ IOC defaults to a one-second client-side cancellation from the first verified ti
 
 ## Kafka and operations
 
-The worker uses `trading-commands` on `45.32.121.19:9092` by default. [The command protocol](docs/kafka.md) documents legacy `MARKET_ORDER`, `LIMIT_ORDER`, `LIMIT_ORDER_FOK`, cancel controls, persistent trading enable/disable, and the position/order/tradability/borrow query controls.
+The worker uses `trading-commands` on `45.32.121.19:9092` by default. The protocol covers `MARKET_ORDER`, `LIMIT_ORDER`, `LIMIT_ORDER_IOC`, `LIMIT_ORDER_FOK`, exact-ticket and symbol-scoped cancellations, persistent trading controls and account queries. [Command protocol](docs/kafka.md)
 
-Live workers publish `account-details` and KTrader v1 `order-status` snapshots at startup, periodically, and after financial actions. They include manual and completed US stock orders. Durable sequencing, pending-delivery recovery, local operation locks, graceful stop controls and exact-reference timed-cancellation recovery preserve the reference runner workflows. Publication failure never replays a completed trade.
+Live workers publish holdings checkpoints and fill-derived position changes to `account-details`. The `order-status` feed includes manual and completed US stock orders. Direct adapters attach the originating Nextgen `command_id` when the account journal and broker evidence identify the same ticket, and publish proven pre-submission rejections. The order outbox retries unacknowledged deliveries across restarts.
 
 ```bash
 .venv/bin/python alpaca/cancel_open_orders.py --id cancel-all-001

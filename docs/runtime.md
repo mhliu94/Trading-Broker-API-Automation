@@ -10,11 +10,11 @@ Start one logical worker per configured broker account:
 .venv/bin/python alpaca/consume.py --config config.json --execute
 ```
 
-The local account operation lock serializes CLI actions, worker actions and snapshot reads. A separate runner lock prevents two local workers from processing the same account concurrently. Preserve the command and publication databases. Independent machines with separate databases do not provide account-wide duplicate protection.
+The local account operation lock serializes CLI and worker commands. Longbridge, Robinhood, Alpaca, TradeStation and Webull use independent clients for holdings and order reads. TradeStation readers share one synchronized OAuth refresh token. A separate runner lock guards the account listener. Keep one executor and preserve both databases for each account.
 
 Pre-action delay logic remains configurable through `action_delay_seconds`, but all new account examples default to **0 seconds**. A nonzero override waits under the account operation lock; a fresh timestamp check runs afterwards before dispatch. Broker rate limiting and FOK/IOC cancellation windows are separate settings.
 
-The worker handles `MARKET_ORDER`, `LIMIT_ORDER`, `LIMIT_ORDER_FOK`, `CANCEL_ORDER`, `CANCEL_OPEN_ORDERS`, `SET_TRADING_ENABLED`, positions, today's orders, capabilities, tradability, and borrow availability. The legacy `ts` timestamp and boolean `cancel_unfilled` flag are recognized. Conflicting fields and aliases reject instead of silently changing an instruction.
+The worker handles `MARKET_ORDER`, `LIMIT_ORDER`, `LIMIT_ORDER_IOC`, `LIMIT_ORDER_FOK`, `CANCEL_ORDER`, `CANCEL_OPEN_ORDERS`, `SET_TRADING_ENABLED`, positions, today's orders, capabilities, tradability and borrow availability. It recognizes the legacy `ts` timestamp and boolean `cancel_unfilled` flag.
 
 `SET_TRADING_ENABLED` changes durable runtime state. Disabling blocks new submissions but permits reads and cancellations. Remote enable cannot override a locally disabled `trading_enabled` setting. Use a new command ID for each intended state transition; replaying an older enable cannot undo a later disable.
 
@@ -26,13 +26,15 @@ The worker handles `MARKET_ORDER`, `LIMIT_ORDER`, `LIMIT_ORDER_FOK`, `CANCEL_ORD
 .venv/bin/python tools/runner_control.py stop --broker alpaca
 ```
 
+For an account-specific configuration, pass the same `--config` to the worker, `tools/journal.py` and `tools/runner_control.py`. A relative `state_dir` belongs to the directory containing that config. An explicit `--journal` takes precedence for the worker and journal tool. Use `--state-dir` with the control tool when managing a custom directory with the standard broker filenames.
+
 SIGINT, SIGTERM and the stop-file control request shutdown after the current operation. A stop request does not cancel broker orders. Health records show the last result/refresh and whether authentication or reconciliation is required. Linux status checks compare process-start identity, avoiding a recycled PID; other platforms explicitly report when that live-process check is unavailable. Custom status/stop paths can be set in Kafka configuration; the helper's default paths use `.state/<broker>.*`.
 
 For direct broker adapters, cancel-all discovery finishes before any cancellation writes. Discovery failures reject only that command with `requests_sent:0` and `submission_outcome:not_submitted`; they do not create an unknown journal entry or stop the listener. Authentication failures still stop intake, and uncertain writes still require reconciliation. Zhuorui's upstream combined cancellation operation retains its own outcome handling. Unknown entries from older versions require evidence-based review; a code upgrade alone does not resolve them.
 
 ## Account and order reporting
 
-With `kafka.publish_snapshots:true` (the live default), startup and periodic refreshes publish account snapshots to `account-details` and full order snapshots to `order-status`. The example interval is 30 seconds, scheduled from completion of the previous refresh attempt. After an order/cancellation, the worker commits the processed input and waits two seconds before refreshing; reporting failure never resubmits that financial command. Persistent trading controls and explicit account/order queries also refresh reporting.
+With `kafka.publish_snapshots:true`, holdings refresh at startup and every `kafka.snapshot_interval_seconds` (default 30). For the five additional adapters, `brokers.<name>.order_poll_seconds` sets a separate order-poll interval (default 1). Slow reads coalesce missed ticks. An observed fill updates the projected position between holdings checkpoints. Verified tickets carry their source command ID. Manual tickets keep their broker identity. Proven local rejections publish a zero-fill terminal record keyed by the command’s synthetic rejection ID. [Account updates](account-deltas.md)
 
 Bitget enables independent monitoring by default at a 1,200 ms interval; an explicit
 `brokers.bitget.monitor.enabled:false` opts into the legacy snapshot loop.
@@ -49,7 +51,7 @@ Output topics must already exist. The worker verifies them before sending; it do
 
 Order snapshots follow KTrader v1: exact string broker IDs, immutable creation times, cumulative fills, distinct lifecycle states, and actual average execution prices. Broker acknowledgement is never treated as a fill. External/manual orders and today's completed orders are included. One record's mapping failure does not discard valid siblings; broker-wide read failures remain explicit. Multi-leg orders that cannot be represented by the single-symbol schema are reported as mapping errors while the raw `orders_today.py` query remains available.
 
-Order delivery uses a separate SQLite outbox. It saves the full payload and sequence before sending, acknowledges only confirmed Kafka deliveries, and retries an identical pending payload after failure/restart. Unchanged observations do not increment sequence. Bitget suppresses unchanged orders across restarts; other brokers republish them once when seen again. Today's pending messages retry even if absent from a new broker response. This follows GigaMoney's current-day policy: prior/future-date pending records are retained for inspection but not replayed. It does not infer that disappearing orders were canceled.
+Order delivery uses a separate SQLite outbox. It saves the full payload and sequence before sending and retries the same pending payload after a delivery failure or restart. The six direct adapters publish changes across restarts. The running reporter follows carried working orders across New York midnight and retries eligible pending deliveries. For the five additional adapters, a missing working ticket gets an exact detail lookup, rotating through missing tickets on successive polls. Only broker evidence closes a ticket. A lower cumulative fill or stale working state after a terminal update is discarded.
 
 The reference account consumer requires numeric cash. Account mappings preserve broker meaning:
 
@@ -64,14 +66,7 @@ Unknown cost basis remains null; a broker's negative diluted position cost remai
 
 ## Native FOK and optional timed cancellation
 
-Bitget also supports explicit IOC emulation with `ioc_policy:"timed_cancel"`.
-For `time_in_force:"ioc"`, the runtime submits the original market or limit order
-as DAY and waits `ioc_cancel_after_seconds` (default 0.5 seconds) after successful
-submission acknowledgement before canceling the remaining quantity. Market
-orders retain the adapter's session restrictions. Partial fills remain effective;
-network and broker latency can delay cancellation. Previews and results identify
-`native_ioc:false` and the requested IOC semantics. Pending cancellation uses the
-same durable recovery and exact-order checks described below.
+The six direct adapters default to `ioc_policy:"timed_cancel"`. The runtime submits an eligible order as DAY and targets cancellation of its remainder after `ioc_cancel_after_seconds` (default 1) from the first verified ticket. A matching broker observation can establish its identity while the placement reply is outstanding. The submitter and observer share one durable cancellation claim. Partial fills remain effective, and broker or network latency can delay cancellation. Set `ioc_policy:"native"` to request native IOC where supported.
 
 Native FOK is the default and uses only combinations supported by the broker. For the six direct API adapters, setting `fok_policy:"timed_cancel"` explicitly enables the reference-style limit-then-cancel workflow for FOK commands. An offline preview shows the actual submitted DAY/GTC request, `native_fok:false`, and `partial_fills_possible:true`. Zhuorui continues to use its own `allow_timed_cancel_fok` option and upstream journal.
 
@@ -86,7 +81,7 @@ A crash/timeout after possible cancellation dispatch causes read-only recovery, 
 .venv/bin/python alpaca/recover_cancellations.py --config config.json --execute
 ```
 
-Live worker startup performs this recovery before intake. Durable terminal evidence also resolves an outer command left pending by a crash between the two journal commits. Unresolved account work blocks new submissions. Bitget keeps its listener, snapshots, queries, and cancellation controls running while it reconciles exact persisted order references: three read-only attempts after exponential waits of 10, 20, and 40 seconds. Verified terminal status is recorded durably and automatically restores submission eligibility. After the third unsuccessful attempt, health reports `retry_exhausted:true`; the order stays pending for review and the listener continues running. No placement or cancellation write is repeated. Other brokers retain their stop-for-reconciliation behavior. Authentication failures still stop intake.
+Live worker startup recovers known timed orders before intake. Durable terminal evidence also resolves a command left pending between journal commits. An unresolved action blocks new placements. All six direct adapters keep reporting and handling queries and cancellation controls while they reconcile. They check after successive waits of 10, 20 and 40 seconds. For the five additional adapters, an ordinary placement with a lost reply can be linked to a unique broker-reported client reference with matching ticket fields. An uncertain cancellation requires terminal evidence for every attempted ticket with an unresolved outcome. After the third unsuccessful check, health reports `retry_exhausted:true` and the journal retains the action for review. Authentication failures stop intake.
 
 ## Uncertain outcomes and credentials
 
@@ -98,7 +93,7 @@ Live worker startup performs this recovery before intake. Durable terminal evide
   --evidence 'Reviewed broker order detail showing this exact ID canceled' --execute
 ```
 
-This records your reviewed evidence; it does not independently prove it and never sends a trade. `found` on a previously unidentified timed submission retains cancellation responsibility and requires exact-ticket verification during recovery. An uncertain cancellation is never reset into a new cancellation attempt. Contradictory replacement of a persisted broker ID is rejected. Ordinary native-order uncertainty likewise requires reconciliation before a new command ID is used.
+The tool records the operator’s reviewed evidence. With `--execute`, recording `found` for a previously unidentified IOC starts the exact-ticket cancellation workflow. Recovery verifies the ticket before sending its first cancellation and retains any prior uncertain cancellation for reconciliation.
 
 A transport-authentication refusal that proves no submission was accepted releases only that safe submission reservation. The worker stops without committing the input so credentials can be repaired and the worker explicitly restarted; normal staleness checks still apply. Timeouts, server failures, or authentication problems after an accepted submission never receive this retry permission. They remain unresolved. Snapshots also stop intake on authentication failures rather than presenting stale account data as current.
 

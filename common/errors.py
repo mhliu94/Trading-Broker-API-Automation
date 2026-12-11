@@ -1,5 +1,10 @@
+from contextlib import contextmanager
+
+
 class BrokerError(Exception):
     """Broker or transport failure; never blindly retry a write."""
+
+    before_submission = False
 
 
 class AuthenticationError(BrokerError):
@@ -50,3 +55,25 @@ class RequestRejected(BrokerError):
 
 class CancellationDiscoveryError(BrokerError):
     """Open-order discovery failed before any cancellation write was attempted."""
+
+
+@contextmanager
+def submission_checks():
+    """Mark failures inside a strictly pre-placement block as zero trading writes."""
+    try:
+        yield
+    except AuthenticationError as error:
+        error.no_submission = True
+        raise
+    except BrokerError as error:
+        error.before_submission = True
+        raise
+
+
+def rejection_details(error):
+    if isinstance(error, BrokerError) and error.before_submission:
+        return {"submission_outcome": "not_submitted", "requests_sent": 0}
+    if isinstance(error, RequestRejected):
+        return {"submission_outcome": "not_submitted", "requests_sent": error.requests_sent,
+                "broker_error_code": error.code, "http_status": error.http_status}
+    return None

@@ -10,9 +10,10 @@ Command field mapping is based on the supplied [Zhuorui KTrader contract](https:
 | --- | --- | --- |
 | Market order | `MARKET_ORDER`, `market` | `symbol`, `side`, `qty_shares` or `quantity` |
 | Limit order | `LIMIT_ORDER`, `limit` | Above plus `limit_price` |
+| IOC limit | `LIMIT_ORDER_IOC`, `ioc` | Above plus `limit_price` |
 | FOK limit | `LIMIT_ORDER_FOK`, `fok` | Above plus `limit_price` |
 | Cancel one | `CANCEL_ORDER`, `cancel_order` | Exact broker `order_id`; some brokers require `symbol` |
-| Cancel open orders | `CANCEL_OPEN_ORDERS`, `cancel_open_orders` | None; configured-account scope |
+| Cancel open orders | `CANCEL_OPEN_ORDERS`, `cancel_open_orders` | Optional `symbol` on direct adapters |
 | Trading state | `SET_TRADING_ENABLED`, `set_trading_enabled` | Boolean `trading_enabled` |
 | Positions | `QUERY_POSITIONS`, `positions`, `holdings` | None; queries all positions |
 | Today's orders | `QUERY_ORDERS`, `orders_today`, `GET_TODAY_ORDERS` | None; queries all today's orders |
@@ -20,11 +21,7 @@ Command field mapping is based on the supplied [Zhuorui KTrader contract](https:
 | Tradability | `TEST_TRADABLE`, `tradability`, `CHECK_SYMBOL` | `symbol` |
 | Borrow availability | `QUERY_BORROW_AVAILABILITY`, `borrow_availability`, `SHORT_AVAILABILITY` | `symbol` |
 
-Bitget also accepts `symbol` on `CANCEL_OPEN_ORDERS`, as sent by Smart buying/selling.
-It cancels only matching US-stock orders in the configured account, after complete
-open-order discovery. Omitting `symbol` keeps the account-wide scope. An `order_id`
-requires `CANCEL_ORDER`. A cancellation acknowledgement is not a terminal result;
-the order-status feed confirms the eventual fill or cancellation.
+Longbridge, Robinhood, Alpaca, TradeStation, Webull and Bitget accept the optional `symbol` sent by Nextgen Smart Buying and Smart Selling on `CANCEL_OPEN_ORDERS`. The worker discovers open US stock orders across creation dates, then cancels matching tickets in the configured account. Omitting the symbol selects all open US stock orders. `CANCEL_ORDER` takes an exact order ID and checks the supplied symbol against the ticket. Webull uses the verified child client ID for the cancellation. The order-status feed supplies the eventual terminal status and cumulative fill.
 
 Kafka commands require `account_id` or `account_num_id`. `broker` and `server_id` may also restrict routing. All supplied selectors must match the selected config. Another target is ignored. A numeric routing ID in `account_id` is accepted, as in KTrader. Query controls can send the same account-addressed envelopes as trading controls.
 
@@ -40,7 +37,7 @@ Kafka commands require `account_id` or `account_num_id`. `broker` and `server_id
 {"id":"halt-limit-101","account_num_id":3,"type":"LIMIT_ORDER","symbol":"AAPL","side":"buy","qty_shares":1,"limit_price":"100.00","time_in_force":"day","asset_class":"us_equity","auction_intent":"luld_reopening"}
 ```
 
-Aliases include `command_id`/`commandId`, `ticker`/`code`, `qty`/`shares`, `price`/`limitPrice`, `timeInForce`/`tif`, `accountId`/`accountNumId`, and `serverId`. Conflicting aliases, nonfinite numbers, duplicate JSON keys, and ambiguous query/order mixtures reject. Quantity is explicit; common notional sizing is not implemented. Cancellation is account-scoped and does not infer broker identity from a symbol/quantity match. `cancel_unfilled:true` is a strict FOK-intent alias; its actual native or timed behavior follows the configured FOK policy. Unknown actions reject instead of becoming market orders. `options` holds broker-specific typed settings; each adapter rejects unsupported options.
+Aliases include `command_id`/`commandId`, `ticker`/`code`, `qty`/`shares`, `price`/`limitPrice`, `timeInForce`/`tif`, `accountId`/`accountNumId` and `serverId`. Conflicting aliases, nonfinite numbers, duplicate JSON keys and ambiguous query/order mixtures reject. Orders require an explicit share quantity. `LIMIT_ORDER_IOC` accepts Nextgen’s `time_in_force:"IOC"` and `cancel_unfilled:true`. On a plain limit order the historical flag alone requests FOK under the configured policy. Each adapter validates its broker-specific `options`.
 
 Producer IDs are preferred. If missing, the worker uses `topic:partition:offset`. New submissions must pass the configurable age limit (default 120 seconds); the Kafka record timestamp and any supplied `ts`/`issued_at`/`timestamp` are checked. `expires_at` is enforced. Cached duplicate results are returned even after the original command becomes stale; pending/unknown submissions never repeat automatically.
 
@@ -50,7 +47,7 @@ Live and preview groups are distinct. Default offset reset is `latest`. Adding t
 
 For order executions, SQLite reserves the ID before dispatch and stores the result before the input offset is committed. Unexpected exit during dispatch leaves a pending reservation requiring reconciliation. Read-only queries always read fresh data and may repeat after delivery failure. The consumer commits only the individual processed partition offset. Results are printed as JSON. Optional `kafka.result_topic` publishes results to a separate existing topic and waits for acknowledgement before committing the input. Duplicate result messages are possible; deduplicate using command ID/message identity. Publication failure stops consumption without committing the record, permitting safe cached-result redelivery for orders.
 
-`result_topic` is unset by default. Do not send command results into `order-status` or `account-details`: those KTrader topics have broker-snapshot schemas. The live worker publishes these snapshot formats on startup, periodically and after relevant actions. Query responses still return broker data in a separate command-result envelope; they are not placed into the snapshot topics. A result such as `submitted` is an acknowledgement, not a filled order.
+`result_topic` is unset by default. The live worker publishes KTrader account checkpoints and deltas to `account-details` and observed order updates to `order-status`. Queries use the separate command-result envelope. Execution quantities come from broker observations.
 
 
 Live workers perform known pending-cancellation recovery before intake. A new order is blocked while any account command or timed cancellation remains unresolved. `tools/journal.py` inspects that state and can record explicitly reviewed broker evidence; it never submits an order. `recover_cancellations.py --execute` may send a never-attempted cancellation for a confirmed exact reference, but never repeats an ambiguous cancellation or submission.

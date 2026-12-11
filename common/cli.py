@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import uuid
 from .commands import decode_command
-from .config import load_config
+from .config import account_journal, load_config
 from .consumer import consume
 from .errors import BrokerError, CommandError
 from .journal import encoded
@@ -17,7 +17,7 @@ def main(broker, fixed_action="command", argv=None):
     parser = argparse.ArgumentParser(description=f"{broker}: {fixed_action}; broker operations are previewed unless --execute is supplied")
     parser.add_argument("--config", default=str(ROOT / "config.json"))
     parser.add_argument("--execute", action="store_true", help="Perform broker reads/submissions; orders also require trading_enabled=true")
-    parser.add_argument("--journal", help="Persistent SQLite deduplication journal (default .state/<broker>.sqlite3)")
+    parser.add_argument("--journal", help="Override the configured account's SQLite journal path")
     if fixed_action == "consume":
         parser.add_argument("--max-messages", type=int, default=0, help="Stop after N records; zero means continuous")
     elif fixed_action == "command":
@@ -29,6 +29,8 @@ def main(broker, fixed_action="command", argv=None):
         if fixed_action == "cancel_order":
             parser.add_argument("--order-id", required=True)
             parser.add_argument("--symbol", help="Broker-native symbol, required by brokers that need it for cancellation")
+        if fixed_action == "cancel_open_orders" and broker != "zhuorui":
+            parser.add_argument("--symbol", help="Cancel open US-stock orders for this symbol only")
         if fixed_action == "set_trading_enabled":
             parser.add_argument("--enabled", choices=["true", "false"], required=True)
         if fixed_action in {"market", "limit", "fok"}:
@@ -44,7 +46,7 @@ def main(broker, fixed_action="command", argv=None):
     runner = None
     try:
         config, selected = load_config(args.config, broker, execute=args.execute)
-        runner = Runner(broker, selected, args.execute, args.journal or ROOT / ".state" / f"{broker}.sqlite3")
+        runner = Runner(broker, selected, args.execute, args.journal or account_journal(broker, selected, args.config))
         if fixed_action == "recover_cancellations":
             result = runner.recover_pending()
             print(encoded(result))

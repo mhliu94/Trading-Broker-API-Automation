@@ -1,5 +1,11 @@
 # US-stock delivery verification
 
+## Future account adapters, 2026-12-01
+
+Longbridge, Robinhood, Alpaca, TradeStation and Webull received the same Nextgen market, limit, IOC and cancellation envelopes. Broker fixtures exercised native order IDs, client references, manual orders, partial fills, ticker-scoped cancellation, journal replay and account isolation. A blocked Longbridge placement reply allowed the independent reader to identify and cancel the IOC ticket exactly once. A separate restart test recovered an Alpaca IOC after a lost reply. [Regression cases](../tests/test_future_accounts.py)
+
+On Windows with Python 3.12 and the Webull SDK installed, **1,048 tests and 35 subtests passed** with outbound sockets blocked. The full run supplied a fixed Linux boot ID for the existing Bitget quota tests. A separate run omitting the two Bitget monitor modules passed 1,011 tests and 35 subtests using the native Windows environment. All five adapters also passed nine standalone CLI checks each against the disabled example config. Verification used simulated broker replies and local SQLite journals. Authenticated permissions, actual fills and live latency require a provisioned account.
+
 ## Bitget cancel-all regression, 2026-11-03
 
 The five Bitget Kafka groups stopped immediately after their respective

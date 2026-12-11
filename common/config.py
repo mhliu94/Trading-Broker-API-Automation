@@ -5,6 +5,16 @@ import re
 from .errors import ConfigurationError
 
 
+def account_journal(broker, selected, config_path):
+    """An explicit account state directory travels with its private config."""
+    directory = selected.get("state_dir")
+    if directory is None:
+        return Path(__file__).resolve().parents[1] / ".state" / (broker + ".sqlite3")
+    if not isinstance(directory, str) or not directory.strip():
+        raise ConfigurationError("state_dir must name a directory")
+    return Path(config_path).expanduser().resolve().parent / Path(directory).expanduser() / (broker + ".sqlite3")
+
+
 def resolve_env(value, strict=True):
     if isinstance(value, dict):
         return {key: resolve_env(item, strict) for key, item in value.items()}

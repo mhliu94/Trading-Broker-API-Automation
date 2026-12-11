@@ -1,5 +1,6 @@
 import requests
 from urllib.parse import urlsplit
+from . import latency
 from .errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown
 
 
@@ -13,6 +14,7 @@ class HttpClient:
         self.timeout = timeout
         self.session = requests.Session()
 
+    @latency.timed("broker_request", "http", arg=1)
     def request(self, method, path, params=None, json=None, headers=None):
         url = path if path.startswith("https://") else self.base_url + "/" + path.lstrip("/")
         if urlsplit(url).netloc != urlsplit(self.base_url).netloc:

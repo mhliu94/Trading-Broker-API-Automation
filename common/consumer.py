@@ -6,7 +6,7 @@ import time
 import signal
 import threading
 from pathlib import Path
-from .commands import decode_command
+from .commands import decode_command, targets
 from .config import resolve_env
 from .errors import BrokerError, ConfigurationError
 from .journal import Journal, encoded
@@ -27,6 +27,10 @@ def _consume(runner, config, max_messages=0):
     routing = runner.config.get("routing", {})
     if not routing.get("account_id") and not routing.get("account_num_id"):
         raise ConfigurationError("Configure broker routing.account_id/account_num_id before listening")
+    if runner.execute and isinstance(getattr(runner, "journal", None), Journal):
+        identity = runner.config.get("journal_account")
+        if not isinstance(identity, str) or not identity.strip():
+            raise ConfigurationError("Configure a stable journal_account before starting the live listener")
     account = str(routing.get("account_id") or routing["account_num_id"])
     mode = "live" if runner.execute else "preview"
     base_group = settings.get("group_prefix", "broker-api-scripts")
@@ -84,7 +88,7 @@ def _consume(runner, config, max_messages=0):
         publication_path = settings.get("publication_journal") or str(runner.journal_path.with_suffix(".publication.sqlite3"))
         publisher = SnapshotPublisher(publication_path,{**routing,"timezone":runner.config.get("timezone","America/New_York")},producer,
                                       account_topic=account_topic,order_topic=order_topic)
-        if runner.broker == 'bitget':
+        if runner.broker != 'zhuorui':
             publisher.republish_on_restart = False
         if monitor_enabled:
             from bitget.monitor import StockMonitor
@@ -102,7 +106,7 @@ def _consume(runner, config, max_messages=0):
     stopped = False
     authentication_required = False
     reconciliation_required = False
-    automatic_reconciliation = (runner.execute and runner.broker == "bitget"
+    automatic_reconciliation = (runner.execute and runner.broker != "zhuorui"
                                 and isinstance(getattr(runner, "journal", None), Journal))
     next_reconciliation = math.inf
     reconciliation_attempts = 0
@@ -123,7 +127,10 @@ def _consume(runner, config, max_messages=0):
             old_handlers[signum]=signal.signal(signum,stop)
     def reporting_error(exc):
         nonlocal authentication_required, stopped
-        print(encoded({"event":"snapshot_refresh_failed","error_type":type(exc).__name__}),flush=True)
+        error = {"event": "snapshot_refresh_failed", "error_type": type(exc).__name__}
+        if isinstance(exc, BrokerError):
+            error["error"] = str(exc)
+        print(encoded(error), flush=True)
         if type(exc).__name__=="AuthenticationError":
             authentication_required=stopped=True
 
@@ -219,7 +226,10 @@ def _consume(runner, config, max_messages=0):
                     payload = None
                     try:
                         payload = decode_command(record.value)
-                        matched = isinstance(payload, dict) and payload.get("account_id") == runner.config.get("routing", {}).get("account_id")
+                        try:
+                            matched = targets(payload, runner.broker, routing, require_account=True)
+                        except BrokerError:
+                            matched = False  # The runner owns validation and the durable outcome.
                         if matched:
                             latency.received(payload, record, received_ms)
                         with latency.span("command_execution", "process", payload) if matched else nullcontext():
@@ -231,9 +241,16 @@ def _consume(runner, config, max_messages=0):
                             rejection = runner.record_preflight_rejection(payload, exc, identity, record.timestamp)
                             if rejection is not None:
                                 result = rejection
+                    if (automatic_reconciliation and result.get("duplicate") and result.get("status") == "authentication_required"
+                            and result.get("submission_outcome") == "unknown"):
+                        # After restart this is a cached uncertain write. Let the
+                        # reconciliation reader test the repaired credentials.
+                        result = {**result, "status": "unknown"}
                     output = encoded(result).encode()
                     print(output.decode(), flush=True)
-                    if result.get("status")=="authentication_required":
+                    if result.get("status")=="authentication_required" or (
+                        result.get("authentication_required") and not result.get("duplicate")
+                    ):
                         authentication_required=stopped=True
                         if health:health.update(status="authentication_required",last_result=result)
                         return

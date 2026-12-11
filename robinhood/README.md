@@ -1,6 +1,6 @@
 # Robinhood US stocks through the official Trading MCP
 
-This folder handles **US-listed equities** using Robinhood's official endpoint, `https://agent.robinhood.com/mcp/trading`. It replaces the former crypto implementation. Market and limit orders, DAY/GTC, account positions, all today's equity orders, cancellation, tradability and account/order snapshots use the official equity tools. Native FOK/IOC, short opening orders and dedicated LULD auction routing are unsupported and rejected, without substituting another order type. Crypto and options are outside this adapter's scope.
+This folder handles **US-listed equities** using Robinhood's official endpoint, `https://agent.robinhood.com/mcp/trading`. Market and limit orders, DAY/GTC, account positions, today's equity orders, cancellation, tradability and account/order snapshots use the official equity tools. Nextgen IOC uses the shared one-second timed cancellation of an eligible DAY order. Broker-native FOK/IOC, short opening orders and dedicated LULD auction routing are unsupported. [Execution policies](../docs/runtime.md#native-fok-and-optional-timed-cancellation)
 
 ## Authentication and schema discovery
 

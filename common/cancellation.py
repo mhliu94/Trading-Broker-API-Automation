@@ -6,13 +6,18 @@ from orders_today(). Acknowledgement is not final cancellation confirmation.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import time
 from urllib.parse import quote, urlencode
 
 from .errors import AuthenticationError, BrokerError, CancellationDiscoveryError, CommandError, OutcomeUnknown
+from .equity_scope import us_stock_symbol
 
 
+ALPACA_OPEN = {"new", "partially_filled", "accepted", "pending_new", "accepted_for_bidding",
+               "stopped", "suspended", "held", "pending_replace"}
+ALPACA_CLOSED = {"filled", "canceled", "expired", "replaced", "rejected", "done_for_day", "calculated"}
 LONG_OPEN = {
     "NotReported", "ReplacedNotReported", "ProtectedNotReported", "VarietiesNotReported",
     "WaitToNew", "NewStatus", "WaitToReplace", "PendingReplaceStatus", "ReplacedStatus",
@@ -76,14 +81,24 @@ def _result(broker, requests, scope=None):
 def _requests(broker, rows, send):
     """Retain earlier results on a partial failure; never resend an uncertain write."""
     results = []
+    authentication_required = False
     for row in rows:
         identity = row["order_id"]
         target = {"order_id": identity}
-        if broker == "bitget" and row.get("symbol"):
+        if row.get("symbol"):
             target["symbol"] = row["symbol"]
+        if broker == "webull":
+            target["client_order_id"] = row["client_order_id"]
         try:
             result = send(row)
             results.append({**target, "status": "no_action" if isinstance(result,dict) and (result.get("already_terminal") or result.get("cancel_requested") is False) else "cancel_requested", "raw": result})
+        except AuthenticationError as exc:
+            if not results:
+                raise
+            results.append({**target, "status": "cancel_rejected" if exc.no_submission else "outcome_unknown",
+                            "error": str(exc)})
+            authentication_required = True
+            break
         except OutcomeUnknown as exc:
             results.append({**target, "status": "outcome_unknown", "error": str(exc)})
             break
@@ -91,24 +106,27 @@ def _requests(broker, rows, send):
             results.append({**target, "status": "cancel_rejected", "error": str(exc)})
             break
     response = _result(broker, results)
+    if authentication_required:
+        response["authentication_required"] = True
+        response["status"] = "outcome_unknown"
     response["not_requested_order_ids"] = [row["order_id"] for row in rows[len(results):]]
     return response
 
 
-def _rh_orders(adapter):
-    return _unique(_rows(adapter.open_stock_orders(), "Robinhood US stock"), "order_id")
+def _rh_orders(adapter, *, include_pending=False):
+    orders = adapter.open_stock_orders(include_pending=True) if include_pending else adapter.open_stock_orders()
+    return _unique(_rows(orders, "Robinhood US stock"), "order_id")
 
 
 def _ts_orders(adapter, *, include_pending=False):
-    accounts = adapter._accounts()
-    rows = []
-    for offset in range(0, len(accounts), 10):
-        segment = ",".join(quote(account, safe="") for account in accounts[offset:offset + 10])
-        rows.extend(adapter._orders(f"/brokerage/accounts/{segment}/orders", {"status": "Open"}))
+    account = adapter.config.get("account_id")
+    if not account or adapter._accounts() != [account]:
+        raise CommandError("TradeStation working-order discovery requires one configured trading account")
+    rows = adapter._orders(f"/brokerage/accounts/{quote(account, safe='')}/orders", {"status": "Open"})
     for row in _rows(rows, "TradeStation"):
-        if row.get("AccountID") not in accounts:
+        if row.get("AccountID") != account:
             raise BrokerError("TradeStation cancellation read returned another account")
-    return [{**row, "order_id": row["OrderID"]} for row in _unique(rows, "OrderID")
+    return [{**row, "order_id": row["OrderID"], "symbol": _order_symbol("tradestation", row)} for row in _unique(rows, "OrderID")
             if adapter.is_us_stock_order(row) and _is_open(row, "Status", TS_OPEN, TS_CLOSED, TS_PENDING, include_pending=include_pending)]
 
 
@@ -199,10 +217,11 @@ def _send(adapter, broker, row):
                                account_id=adapter._account_id(), client_order_id=row["client_order_id"])
         if isinstance(result, dict) and (result.get("error") or result.get("error_code")):
             raise BrokerError("Webull cancellation returned a broker error")
-        if not isinstance(result, dict) or not (
-            result.get("client_order_id") == row["client_order_id"] or result.get("order_id") == identity
-        ):
+        if not isinstance(result, dict) or not {"client_order_id", "order_id"}.intersection(result):
             raise OutcomeUnknown("Webull cancellation acknowledgement omitted the matching order ID")
+        expected = {"account_id": adapter._account_id(), "order_id": identity, "client_order_id": row["client_order_id"]}
+        if any(result[key] != value for key, value in expected.items() if key in result):
+            raise OutcomeUnknown("Webull cancellation acknowledgement differs from the requested ticket")
         return result
     raise CommandError("Unknown cancellation broker")
 
@@ -212,10 +231,30 @@ def _bitget_bulk(adapter, rows):
     return _requests("bitget",rows,lambda row:_send(adapter,"bitget",row))
 
 
+def _order_symbol(broker, row):
+    if broker == "tradestation":
+        legs = row.get("Legs")
+        if legs is None:
+            return us_stock_symbol(row.get("Symbol"))
+        if not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict):
+            raise BrokerError("TradeStation cancellation requires a single stock leg")
+        symbol = us_stock_symbol(legs[0].get("Symbol"))
+        if row.get("Symbol") is not None and us_stock_symbol(row["Symbol"]) != symbol:
+            raise BrokerError("TradeStation order and leg symbols disagree")
+        return symbol
+    return us_stock_symbol(row.get("symbol"), qualified=broker in {"bitget", "longbridge"})
+
+
 def cancel_order(adapter, broker, command):
     """Cancel one verified US-stock order; never an unrelated asset class."""
     identity=_id(command.get("order_id"))
     if broker=="zhuorui":return _zhuorui(adapter,"cancel_order",command)
+    with _discovery():
+        rows = _single_order_targets(adapter, broker, identity, command)
+    return _requests(broker, rows, lambda row: _send(adapter, broker, row))
+
+
+def _single_order_targets(adapter, broker, identity, command):
     if broker in {"bitget","robinhood"}:
         if broker=="bitget":rows=_bitget_orders(adapter,command)
         else:
@@ -224,14 +263,11 @@ def cancel_order(adapter, broker, command):
             opened={"new","queued","confirmed","unconfirmed","partially_filled"}
             closed={"filled","cancelled","partially_filled_rest_cancelled","rejected","failed","voided"}
             rows=[{**row,"order_id":identity}] if _is_open(row,"state",opened,closed,{"pending_cancelled"}) else []
-        return _requests(broker,rows,lambda row:_send(adapter,broker,row))
-    if broker=="alpaca":
+    elif broker=="alpaca":
         row=adapter.http.request("GET","/v2/orders/"+quote(identity,safe=""))
         if not isinstance(row,dict) or row.get("id")!=identity:raise BrokerError("Alpaca order identity mismatch")
         if not adapter.is_us_stock_order(row):raise CommandError("Cancellation is restricted to US stock orders")
-        opened={"new","partially_filled","accepted","pending_new","accepted_for_bidding","stopped","suspended","held","pending_replace"}
-        closed={"filled","canceled","expired","replaced","rejected","done_for_day","calculated"}
-        rows=[{**row,"order_id":identity}] if _is_open(row,"status",opened,closed,{"pending_cancel"}) else []
+        rows=[{**row,"order_id":identity}] if _is_open(row,"status",ALPACA_OPEN,ALPACA_CLOSED,{"pending_cancel"}) else []
     elif broker=="tradestation":rows=_ts_orders(adapter)
     elif broker=="longbridge":
         row=adapter._request("get","/v1/trade/order?"+urlencode({"order_id":identity}))
@@ -242,7 +278,11 @@ def cancel_order(adapter, broker, command):
     else:raise CommandError("Unknown cancellation broker")
     rows=[row for row in rows if identity in {row["order_id"],row.get("client_order_id")}]
     if len(rows)>1:raise BrokerError("Cancellation ID ambiguously matches multiple orders")
-    return _requests(broker,rows,lambda row:_send(adapter,broker,row))
+    if rows and "symbol" in command:
+        requested = us_stock_symbol(command["symbol"], qualified=broker in {"bitget", "longbridge"})
+        if _order_symbol(broker, rows[0]) != requested:
+            raise CancellationDiscoveryError("Cancellation symbol differs from the exact order")
+    return rows
 
 
 def _zhuorui(adapter, operation, command):
@@ -279,7 +319,8 @@ def _discover_open_orders(adapter, broker, *, include_pending=False):
         rows=[];seen=set();params={"status":"open","limit":500,"direction":"desc","nested":"false"}
         for _ in range(int(adapter.config.get("max_pages",10000))):
             page=_rows(adapter.http.request("GET","/v2/orders",params=params),"Alpaca")
-            rows.extend({**row,"order_id":_id(row.get("id"))} for row in page if adapter.is_us_stock_order(row))
+            rows.extend({**row,"order_id":_id(row.get("id"))} for row in page if adapter.is_us_stock_order(row)
+                        and _is_open(row, "status", ALPACA_OPEN, ALPACA_CLOSED, {"pending_cancel"}, include_pending=include_pending))
             if len(page)<500:break
             cursor=_id(page[-1].get("id"))
             if cursor in seen:raise BrokerError("Repeated Alpaca open-order cursor; no cancellations sent")
@@ -289,23 +330,19 @@ def _discover_open_orders(adapter, broker, *, include_pending=False):
     else:
         loaders={"robinhood":_rh_orders,"tradestation":_ts_orders,"longbridge":_long_orders,"webull":_webull_orders,"bitget":_bitget_orders}
         if broker not in loaders:raise CommandError("Unknown cancellation broker")
-        rows=(loaders[broker](adapter, include_pending=True) if include_pending and broker != "robinhood"
-              else loaders[broker](adapter))
+        rows=loaders[broker](adapter, include_pending=include_pending)
     return rows
 
 
-def cancel_open_orders(adapter, broker, command=None):
-    """Cancel discovered US-stock orders only; account-wide bulk delete is unsafe."""
-    if broker=="zhuorui":return _zhuorui(adapter,"cancel_open_orders",command)
-    symbol = (adapter.stock_symbol(command["symbol"])
-              if broker == "bitget" and command and command.get("symbol") is not None else None)
+@contextmanager
+def _discovery():
+    """Keep read-only failures separate from partial or uncertain cancel writes."""
     try:
-        rows = _discover_open_orders(adapter, broker)
-        if symbol is not None:
-            # Smart algos request cancellation for their symbol. Never widen
-            # that intent to unrelated orders in the configured account.
-            rows = [row for row in rows if adapter.stock_symbol(row.get("symbol")) == symbol]
-    except (AuthenticationError, CommandError):
+        yield
+    except AuthenticationError as exc:
+        exc.no_submission = True
+        raise
+    except (CommandError, CancellationDiscoveryError):
         raise
     except Exception as exc:
         # This boundary contains reads only. In particular, a transport timeout
@@ -313,6 +350,20 @@ def cancel_open_orders(adapter, broker, command=None):
         # starts, its partial/uncertain write results must retain their meaning.
         message = str(exc) if isinstance(exc, BrokerError) else "Open-order discovery failed"
         raise CancellationDiscoveryError(message + "; no cancellations sent") from exc
+
+
+def cancel_open_orders(adapter, broker, command=None):
+    """Cancel each discovered US-stock ticket matching every supplied selector."""
+    symbol = (us_stock_symbol(command["symbol"], qualified=broker in {"bitget", "longbridge"})
+              if command and "symbol" in command else None)
+    if broker == "zhuorui":
+        if symbol is not None:
+            raise CommandError("The Zhuorui bridge supports only account-wide cancel_open_orders")
+        return _zhuorui(adapter, "cancel_open_orders", command)
+    with _discovery():
+        rows = _discover_open_orders(adapter, broker)
+        if symbol is not None:
+            rows = [row for row in rows if _order_symbol(broker, row) == symbol]
     result = _requests(broker,rows,lambda row:_send(adapter,broker,row))
     if symbol is not None:
         result["scope"] = "Configured account; open US-stock orders for " + symbol

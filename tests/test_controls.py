@@ -23,7 +23,7 @@ def test_controls_normalize_and_conflicts_reject():
     assert normalize({"id":"x","type":"CANCEL_OPEN_ORDERS"},"alpaca",{})["action"] == "cancel_open_orders"
     result = normalize({"id":"x","type":"CANCEL_ORDER","orderId":"123"},"alpaca",{})
     assert result["order_id"] == "123"
-    for raw in ({"type":"CANCEL_ORDER"}, {"type":"CANCEL_OPEN_ORDERS","symbol":"AAPL"}, {"type":"SET_TRADING_ENABLED","trading_enabled":"false"}):
+    for raw in ({"type":"CANCEL_ORDER"}, {"type":"CANCEL_OPEN_ORDERS","symbol":""}, {"type":"SET_TRADING_ENABLED","trading_enabled":"false"}):
         with pytest.raises(CommandError):
             normalize({"id":"x",**raw},"alpaca",{})
 

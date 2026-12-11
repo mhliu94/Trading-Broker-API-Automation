@@ -1,4 +1,5 @@
 """Longbridge HK/SG account OpenAPI adapter (including US-listed securities)."""
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 import hashlib
@@ -9,7 +10,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 import requests
 
-from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder
+from common import latency
+from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, submission_checks
 from common.equity_scope import require_us_equity, us_stock_symbol
 from common.utils import decimal_string, in_window
 
@@ -18,6 +20,10 @@ class Adapter:
     def __init__(self, config: dict):
         self.config = config
         self._http = None
+
+    @staticmethod
+    def correlation(command_id):
+        return str(uuid5(NAMESPACE_URL, "longbridge:" + str(command_id)))
 
     def build_order(self, command: dict) -> dict:
         tif = command.get("time_in_force", "day").lower()
@@ -59,7 +65,7 @@ class Adapter:
             "time_in_force": "Day" if tif == "day" else "GTC",
             "outside_rth": outside,
             # Broker-side idempotency lasts 10 minutes; the shared ledger persists longer.
-            "client_request_id": str(uuid5(NAMESPACE_URL, "longbridge:" + str(command["id"]))),
+            "client_request_id": self.correlation(command["id"]),
         }
         if order_type == "limit":
             if command.get("limit_price") is None:
@@ -74,6 +80,9 @@ class Adapter:
             if not isinstance(options["remark"], str) or len(options["remark"]) > 255:
                 raise UnsupportedOrder("Longbridge remark must be a string of at most 255 characters")
             result["remark"] = options["remark"]
+        else:
+            # History and detail echo the remark even when they omit the request ID.
+            result["remark"] = "cmd:" + result["client_request_id"]
         return result
 
     def _client(self):
@@ -131,9 +140,12 @@ class Adapter:
                 result[key] = Adapter._normalize_order_ids(item, mutation=mutation)
         return result
 
+    @latency.timed("broker_request", "longbridge_http", arg=1)
     def _request(self, method, path, body=None):
-        client = self._client()
-        prepared = self._prepare_request(method, path, body, int(time.time()))
+        placement = method.lower() == "post" and path == "/v1/trade/order"
+        with (submission_checks() if placement else nullcontext()):
+            client = self._client()
+            prepared = self._prepare_request(method, path, body, int(time.time()))
         write = method.lower() != "get" and not path.startswith("/quote/")
         try:
             response = client.send(prepared, timeout=self.config.get("timeout", 20), allow_redirects=False)

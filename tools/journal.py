@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from common.config import load_config
+from common.config import account_journal, load_config
 from common.journal import Journal,encoded
 from common.errors import BrokerError,ConfigurationError
 from common.locking import operation_lock
@@ -26,7 +26,7 @@ def main():
     try:
         _,config=load_config(args.config,args.broker,False)
         if not config.get("journal_account"):raise ConfigurationError("Set the same stable journal_account used by the worker")
-        path=Path(args.journal or Path(__file__).resolve().parents[1]/".state"/(args.broker+".sqlite3"))
+        path=Path(args.journal or account_journal(args.broker, config, args.config))
         if not path.is_file():raise ConfigurationError("No command journal exists at this path")
         scope=args.broker+":"+config["journal_account"]
         lock=path.with_suffix("."+hashlib.sha256(scope.encode()).hexdigest()[:16]+".lock")

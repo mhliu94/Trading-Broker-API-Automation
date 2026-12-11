@@ -2,23 +2,34 @@
 from datetime import timedelta
 from decimal import Decimal
 import time
+from threading import Lock
 from urllib.parse import quote
 
-from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder
+from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, submission_checks
 from common.equity_scope import require_us_equity, us_stock_symbol
 from common.http import HttpClient
 from common.utils import client_order_id, decimal_string, in_window
 
 
 class Adapter:
-    def __init__(self, config):
+    def __init__(self, config, *, token_provider=None):
         self.config = config
         self._http = None
         self._access_token = config.get("access_token")
         self._refresh_token = config.get("refresh_token")
         self._expires_at = float(config.get("access_token_expires_at", 0))
+        self._token_lock = Lock()
+        self._token_provider = token_provider or self._token
+
+    def reporting_client(self):
+        # Each reader owns its HTTP session. All readers share one rotating OAuth grant.
+        return type(self)(self.config, token_provider=self._token_provider)
 
     def _token(self):
+        with self._token_lock:
+            return self._get_or_refresh_token()
+
+    def _get_or_refresh_token(self):
         if self._access_token and (not self._refresh_token or time.time() < self._expires_at - 60):
             return self._access_token
         if not self._refresh_token or not self.config.get("client_id"):
@@ -59,7 +70,7 @@ class Adapter:
                 self.config.get("base_url", "https://sim-api.tradestation.com/v3"),
                 timeout=self.config.get("timeout", 20),
             )
-        result = self._http.request(method, path, headers={"Authorization": "Bearer " + self._token()}, **kwargs)
+        result = self._http.request(method, path, headers={"Authorization": "Bearer " + self._token_provider()}, **kwargs)
         if not isinstance(result, dict):
             raise (OutcomeUnknown if method.upper() not in {"GET", "HEAD"} else BrokerError)("Unexpected TradeStation response")
         if result.get("Error") or result.get("Errors"):
@@ -76,8 +87,14 @@ class Adapter:
             raise ConfigurationError("TradeStation requires account_id or account_ids for queries")
         return list(dict.fromkeys(accounts))
 
+    @staticmethod
+    def correlation(command_id):
+        return client_order_id(command_id, max_length=22)
+
     def build_order(self, command):
-        options = command.get("options") or {}
+        options = dict(command.get("options") or {})
+        if options.pop("extended_hours", False) is not False or command.get("extended_hours", False) is not False:
+            raise UnsupportedOrder("Extended-hours routing is unavailable in this TradeStation adapter")
         unknown = set(options) - {"trade_action", "route"}
         if unknown:
             raise UnsupportedOrder("Unsupported TradeStation options: " + ", ".join(sorted(unknown)))
@@ -103,7 +120,7 @@ class Adapter:
             "Symbol": symbol, "Quantity": quantity,
             "OrderType": order_type.title(), "TradeAction": action,
             "TimeInForce": {"Duration": tif.upper()},
-            "OrderConfirmID": client_order_id(str(command["id"]), max_length=22),
+            "OrderConfirmID": self.correlation(command["id"]),
         }
         route = options.get("route", self.config.get("route"))
         if route:
@@ -120,11 +137,12 @@ class Adapter:
         return payload
 
     def place_order(self, command):
-        payload = self.build_order(command)
-        if not self.config.get("account_id"):
-            raise ConfigurationError("TradeStation order submission requires a single account_id")
-        if self._symbol_details(payload["Symbol"])["AssetType"] != "STOCK":
-            raise UnsupportedOrder("TradeStation order submission is restricted to US stocks")
+        with submission_checks():
+            payload = self.build_order(command)
+            if not self.config.get("account_id"):
+                raise ConfigurationError("TradeStation order submission requires a single account_id")
+            if self._symbol_details(payload["Symbol"])["AssetType"] != "STOCK":
+                raise UnsupportedOrder("TradeStation order submission is restricted to US stocks")
         result = self._request("POST", "/orderexecution/orders", json=payload)
         if not isinstance(result, dict) or result.get("Error") or result.get("Errors"):
             raise OutcomeUnknown("TradeStation submission did not provide an unambiguous accepted order")

@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 from .errors import CommandError, OutcomeUnknown
 
 
@@ -123,7 +124,7 @@ class Journal:
                     if not known_id and record.get("requested_time_in_force") == "ioc":
                         from .timed_cancel import _ensure_ticket_clocks, remember_ioc_ticket
                         _ensure_ticket_clocks(self.db)
-                        known_at = datetime.fromisoformat(result["reconciled_at"]).timestamp()
+                        known_at = time.time()
                         known_at = remember_ioc_ticket(self.db, scope, command_id, broker_order_id, known_at)
                         if known_at is None:
                             raise CommandError("Reconciliation conflicts with an independently observed IOC ticket")

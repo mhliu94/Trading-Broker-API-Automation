@@ -38,7 +38,7 @@ def collect_account(adapter, broker):
         from .snapshot_asia import collect_account as collect
         result = collect(adapter, broker)
         cash = result["cash_by_currency"]
-        result["cash"] = cash.get("USD", 0)
+        result["cash"] = number(cash.get("USD"), "USD cash balance")
         if broker == "longbridge":
             result["available_cash_by_currency"] = dict(cash)
         return result
@@ -60,10 +60,11 @@ def collect_account(adapter, broker):
         mapped=[]
         for row in positions:
             item=position(row.get("symbol"),row.get("qty"),row.get("avg_entry_price"))
-            for source,dest in (("current_price","marketPrice"),("market_value","marketValue"),("unrealized_intraday_pl","dailyPL")):
+            for source,dest in (("current_price","marketPrice"),("market_value","marketValue"),("unrealized_intraday_pl","dailyPL"),
+                                ("qty_available", "available_qty")):
                 if row.get(source) is not None:item[dest]=number(row[source],source)
             mapped.append(item)
-        return {"cash":cash.get("USD",0),"cash_by_currency":cash,"positions":mapped,"cash_basis":"cash_balance"}
+        return {"cash":number(cash.get("USD"), "USD cash balance"),"cash_by_currency":cash,"positions":mapped,"cash_basis":"cash_balance"}
     if broker == "tradestation":
         account_id=adapter.config.get("account_id")
         if not account_id or adapter._accounts()!=[account_id]:
@@ -76,12 +77,12 @@ def collect_account(adapter, broker):
         if row.get("CurrencyDetails"):
             cash={r["Currency"]:number(r.get("CashBalance"),"currency cash") for r in row["CurrencyDetails"]}
         else:
-            cash={adapter.config.get("account_currency","USD"):number(row.get("CashBalance"),"cash")}
+            cash={row.get("Currency") or adapter.config.get("account_currency","USD"):number(row.get("CashBalance"),"cash")}
         mapped=[]
         for row in positions:
             if row.get("AccountID")!=account_id:raise BrokerError("Position belongs to a different TradeStation account")
             mapped.append(position(row.get("Symbol"),row.get("Quantity"),row.get("AveragePrice")))
-        return {"cash":cash.get("USD",0),"cash_by_currency":cash,"positions":mapped,"cash_basis":"cash_balance"}
+        return {"cash":number(cash.get("USD"), "USD cash balance"),"cash_by_currency":cash,"positions":mapped,"cash_basis":"cash_balance"}
     raise ConfigurationError("No account snapshot mapper for broker")
 
 
@@ -129,7 +130,7 @@ def map_order(broker,row,observed_at):
                           statuses.get(row.get("Status"),"UNKNOWN"),leg.get("QuantityOrdered"),leg.get("ExecQuantity"),row.get("FilledPrice"))
         for src,dest in (("LimitPrice","limit_price"),("StopPrice","stop_price")):
             if row.get(src) is not None:result[dest]=number(row[src],src)
-        for src,dest in (("Currency","currency"),("Duration","time_in_force")):
+        for src,dest in (("Currency","currency"),("Duration","time_in_force"),("OrderConfirmID","client_order_id")):
             if row.get(src):result[dest]=row[src]
         result["message"]=str(row.get("StatusDescription") or row.get("Status"))[:2000]
         return result
@@ -163,6 +164,8 @@ def collect_orders(adapter,broker,start,end,now=None,errors=None):
     else:
         # Transport/account-wide query failures are never converted to an
         # apparently successful empty result, even in partial-report mode.
+        if broker == "tradestation" and adapter._accounts() != [adapter.config.get("account_id")]:
+            raise ConfigurationError("TradeStation order reporting requires one configured trading account")
         rows=adapter.orders_today(start,end)
     if not isinstance(rows,list):
         raise BrokerError("Unexpected broker order snapshot list")
@@ -171,6 +174,8 @@ def collect_orders(adapter,broker,start,end,now=None,errors=None):
         original=row
         try:
             if not isinstance(row,dict):raise BrokerError("Unexpected order record")
+            if broker == "tradestation" and row.get("AccountID") != adapter.config["account_id"]:
+                raise BrokerError("TradeStation order does not identify the configured account")
             if broker=="zhuorui":
                 row=dict(row)
                 for key in ("quantity","filled_quantity","average_fill_price","limit_price","stop_price","notional"):

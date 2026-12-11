@@ -5,7 +5,8 @@ import logging
 import sys
 import time
 
-from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder
+from common import latency
+from common.errors import AuthenticationError, BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, submission_checks
 from common.equity_scope import require_us_equity, us_stock_symbol
 from common.utils import client_order_id, decimal_string, in_window
 
@@ -15,6 +16,10 @@ class Adapter:
         self.config = config
         self._trade = None
         self._api = None
+
+    @staticmethod
+    def correlation(command_id):
+        return client_order_id(command_id, max_length=32)
 
     def build_order(self, command: dict) -> dict:
         require_us_equity(command, self.config)
@@ -37,7 +42,7 @@ class Adapter:
         if set(options) - {"support_trading_session", "extended_hours"}:
             raise UnsupportedOrder("Webull options supports only support_trading_session and extended_hours")
         result = {
-            "combo_type": "NORMAL", "client_order_id": client_order_id(command["id"], max_length=32),
+            "combo_type": "NORMAL", "client_order_id": self.correlation(command["id"]),
             "symbol": symbol, "instrument_type": instrument, "market": "US",
             "order_type": kind, "quantity": quantity, "side": side,
             "time_in_force": tif, "entrust_type": "QTY",
@@ -122,6 +127,7 @@ class Adapter:
         return None
 
     @staticmethod
+    @latency.timed("broker_request", "webull_sdk")
     def _call(method, *, mutation=False, **kwargs):
         try:
             response = method(**kwargs)
@@ -143,9 +149,11 @@ class Adapter:
             raise (OutcomeUnknown if mutation else BrokerError)("Webull returned invalid JSON") from exc
 
     def place_order(self, command: dict):
-        order = self.build_order(command)
-        account = self._account_id()
-        result = self._call(self._client().order_v3.place_order, mutation=True, account_id=account, new_orders=[order])
+        with submission_checks():
+            order = self.build_order(command)
+            account = self._account_id()
+            place = self._client().order_v3.place_order
+        result = self._call(place, mutation=True, account_id=account, new_orders=[order])
         if not isinstance(result, dict):
             raise OutcomeUnknown("Webull submission returned no order acknowledgement; reconcile before retrying")
         identity = result.get("order_id")
@@ -289,8 +297,12 @@ class Adapter:
         for group in groups:
             if not isinstance(group, dict) or not isinstance(group.get("orders"), list):
                 raise BrokerError("Webull returned an invalid order group")
+            if group.get("account_id", account) != account:
+                raise BrokerError("Webull order group belongs to another account")
             for raw_order in group["orders"]:
                 order = dict(raw_order)
+                if order.get("account_id", account) != account:
+                    raise BrokerError("Webull order belongs to another account")
                 order_id = order.get("order_id") or order.get("client_order_id")
                 placed = order.get("place_time_at") or order.get("place_time")
                 if order_id is None or placed is None:

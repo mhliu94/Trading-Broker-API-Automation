@@ -14,8 +14,8 @@ import math
 import time
 from urllib.parse import quote, urlencode
 
-from .cancellation import _send as send_confirmed_cancel, TS_CLOSED, LONG_CLOSED, TS_OPEN, LONG_OPEN
-from .errors import AuthenticationError, BrokerError, CommandError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, RequestRejected
+from .cancellation import _send as send_confirmed_cancel, TS_CLOSED, LONG_CLOSED, TS_OPEN, LONG_OPEN, ALPACA_OPEN
+from .errors import AuthenticationError, BrokerError, CommandError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, rejection_details
 from .journal import encoded
 from .equity_scope import require_us_equity, us_stock_symbol
 
@@ -231,9 +231,8 @@ def _validate_ticket(broker, record, row):
         raise BrokerError("Order detail quantity or limit differs from the submitted ticket") from None
 
 
-def _detail(adapter, broker, record):
-    """Read only exact persisted identity, with account scoping where required."""
-    identity = record["order_id"]
+def read_order_detail(adapter, broker, identity, client_id=None):
+    """Read one exact US-stock order in the configured account."""
     if broker == "alpaca":
         row = adapter.http.request("GET", "/v2/orders/" + quote(identity, safe=""))
         field, state = "id", "status"
@@ -253,18 +252,19 @@ def _detail(adapter, broker, record):
         row = adapter._request("get", "/v1/trade/order?" + urlencode({"order_id": identity}))
         field, state = "order_id", "status"
     elif broker == "webull":
+        if not client_id:
+            raise BrokerError("Webull detail requires the original child client order ID")
         response = adapter._call(adapter._client().order_v3.get_order_detail,
-                                 account_id=adapter._account_id(), client_order_id=record["client_order_id"])
-        if not isinstance(response, dict):
-            raise BrokerError("Webull detail is not an object")
-        row = _single(response.get("orders"), "client_order_id", record["client_order_id"])
+                                 account_id=adapter._account_id(), client_order_id=client_id)
+        if not isinstance(response, dict) or response.get("account_id", adapter._account_id()) != adapter._account_id():
+            raise BrokerError("Webull detail does not identify the configured account")
+        row = _single(response.get("orders"), "client_order_id", client_id)
         if row.get("account_id", adapter._account_id()) != adapter._account_id():
             raise BrokerError("Webull detail does not match the configured account")
         if identity not in {row.get("order_id"), row.get("client_order_id")}:
             raise BrokerError("Webull detail returned a different broker reference")
         if not adapter.is_us_stock_order(row):
             raise BrokerError("Persisted order is outside the US-stock scope; no cancellation sent")
-        _validate_ticket(broker, record, row)
         return row, row.get("status")
     else:
         raise ConfigurationError("No timed-cancellation detail API for this broker")
@@ -272,8 +272,13 @@ def _detail(adapter, broker, record):
         raise BrokerError("Order detail does not match the submitted broker reference")
     if broker not in {"bitget","robinhood"} and not adapter.is_us_stock_order(row):
         raise BrokerError("Persisted order is outside the US-stock scope; no cancellation sent")
-    _validate_ticket(broker, record, row)
     return row, row.get(state)
+
+
+def _detail(adapter, broker, record):
+    row, state = read_order_detail(adapter, broker, record["order_id"], record["client_order_id"])
+    _validate_ticket(broker, record, row)
+    return row, state
 
 
 def _terminal(broker, state):
@@ -373,7 +378,7 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
         record["result"] = result
         _save(journal, scope, record, "cancel_pending")
         return result
-    opened = {"alpaca": {"new", "partially_filled", "accepted", "pending_new", "accepted_for_bidding", "stopped", "suspended", "held", "pending_replace"},
+    opened = {"alpaca": ALPACA_OPEN,
               "bitget": {"NotReported", "ReplacedNotReported", "ProtectedNotReported", "VarietiesNotReported", "WaitToNew", "New", "WaitToReplace", "PendingReplace", "Replaced", "PartialFilled"}, "robinhood": {"new", "queued", "confirmed", "unconfirmed", "partially_filled"},
               "tradestation": TS_OPEN, "longbridge": LONG_OPEN,
               "webull": {"PENDING", "SUBMITTED", "PARTIAL_FILLED", "PARTIAL FILLED"}}[broker]
@@ -408,6 +413,12 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
             return result
     if deadline is not None:
         remaining = deadline - time.monotonic()
+        # A coarse monotonic tick can advance across the deadline before the
+        # durable ticket clock does. Ignore larger differences from clock changes.
+        wall_remaining = record["deadline_at"] - time.time()
+        resolution = time.get_clock_info("monotonic").resolution + time.get_clock_info("time").resolution
+        if 0 < wall_remaining - remaining <= resolution:
+            remaining = wall_remaining
         if remaining > 0:
             time.sleep(remaining)
         proof = journal.db.execute("SELECT order_id,conflict FROM ioc_ticket_clocks WHERE scope=? AND command_id=?",
@@ -488,10 +499,9 @@ def execute(adapter, broker, command, journal, scope):
 
 
 def _submission_failure(journal, scope, record, exc):
-    if isinstance(exc, RequestRejected):
-        record["result"] = _result(record, "rejected", terminal_confirmed=False,
-            submission_outcome="not_submitted", requests_sent=exc.requests_sent,
-            broker_error_code=exc.code, http_status=exc.http_status, message=str(exc))
+    rejection = rejection_details(exc)
+    if rejection:
+        record["result"] = _result(record, "rejected", terminal_confirmed=False, message=str(exc), **rejection)
         _save(journal, scope, record, "complete")
         raise exc
     if isinstance(exc, AuthenticationError):
@@ -509,12 +519,15 @@ def _submission_failure(journal, scope, record, exc):
     return result
 
 
-def drive_verified_ioc(adapter, broker, journal, scope, identity, *, response=None, error=None):
-    """One cancellation owner across submit replies, status observers and operator links."""
+def ioc_lock(journal, scope):
     from .locking import operation_lock
     lock_key = hashlib.sha256(scope.encode()).hexdigest()[:16]
-    lock_path = journal.path.with_suffix("." + lock_key + ".ioc.lock")
-    with operation_lock(lock_path, timeout=300):
+    return operation_lock(journal.path.with_suffix("." + lock_key + ".ioc.lock"), timeout=300)
+
+
+def drive_verified_ioc(adapter, broker, journal, scope, identity, *, response=None, error=None):
+    """One cancellation owner across submit replies, status observers and operator links."""
+    with ioc_lock(journal, scope):
         found = journal.db.execute("SELECT record FROM timed_cancellations WHERE scope=? AND command_id=?",
                                    (scope, identity)).fetchone()
         if found is None:

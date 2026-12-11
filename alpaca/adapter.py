@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import quote, urlsplit
 
-from common.errors import BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder
+from common.errors import BrokerError, ConfigurationError, OutcomeUnknown, UnsupportedOrder, submission_checks
 from common.equity_scope import require_us_equity, us_stock_symbol
 from common.http import HttpClient
 from common.utils import client_order_id, decimal_string, in_window, iso_utc
@@ -26,6 +26,10 @@ class Adapter:
                 timeout=self.config.get("timeout", 20),
             )
         return self._http
+
+    @staticmethod
+    def correlation(command_id):
+        return client_order_id(command_id, max_length=48)
 
     def build_order(self, command):
         options = command.get("options") or {}
@@ -55,7 +59,7 @@ class Adapter:
         payload = {
             "symbol": symbol, "qty": quantity, "side": command["side"],
             "type": order_type, "time_in_force": tif,
-            "client_order_id": client_order_id(str(command["id"]), max_length=48),
+            "client_order_id": self.correlation(command["id"]),
         }
         if order_type == "limit":
             if command.get("limit_price") is None:
@@ -83,10 +87,11 @@ class Adapter:
         return payload
 
     def place_order(self, command):
-        payload = self.build_order(command)
-        asset = self._stock_asset(payload["symbol"])
-        if payload["time_in_force"] == "fok" and str(asset.get("exchange", "")).upper() == "OTC":
-            raise UnsupportedOrder("Alpaca OTC stocks do not support native FOK")
+        with submission_checks():
+            payload = self.build_order(command)
+            asset = self._stock_asset(payload["symbol"])
+            if payload["time_in_force"] == "fok" and str(asset.get("exchange", "")).upper() == "OTC":
+                raise UnsupportedOrder("Alpaca OTC stocks do not support native FOK")
         result = self.http.request("POST", "/v2/orders", json=payload)
         if not isinstance(result, dict):
             raise OutcomeUnknown("Alpaca submission returned no order acknowledgement; reconcile before retrying")

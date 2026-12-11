@@ -12,7 +12,8 @@ import json
 import time
 import uuid
 
-from common.errors import AuthenticationError, BrokerError, ConfigurationError, UnsupportedOrder, OutcomeUnknown
+from common import latency
+from common.errors import AuthenticationError, BrokerError, ConfigurationError, UnsupportedOrder, OutcomeUnknown, submission_checks
 from common.utils import decimal_string, in_window, iso_utc
 from common.equity_scope import require_us_equity, us_stock_symbol
 
@@ -57,9 +58,16 @@ class Adapter:
             raise ConfigurationError("Robinhood requires account_number for its US equities account")
         return {"account_number": account}
 
+    @staticmethod
+    def correlation(command_id):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, "broker-api-scripts:robinhood:equity:" + command_id))
+
     def build_order(self, command: dict) -> dict:
         require_us_equity(command, self.config)
-        if command.get("options"):
+        options = dict(command.get("options") or {})
+        if options.pop("extended_hours", False) is not False or command.get("extended_hours", False) is not False:
+            raise UnsupportedOrder("This US stock adapter currently submits regular-session orders only")
+        if options:
             raise UnsupportedOrder("Robinhood stock adapter does not accept extra order options")
         side, kind = command.get("side"), command.get("order_type")
         if side not in {"buy", "sell"} or kind not in {"market", "limit"}:
@@ -67,8 +75,6 @@ class Adapter:
         tif = command.get("time_in_force", "day")
         if tif not in {"day", "gtc"}:
             raise UnsupportedOrder("Robinhood equity MCP has no verified FOK/IOC; use DAY or GTC")
-        if command.get("extended_hours"):
-            raise UnsupportedOrder("This US stock adapter currently submits regular-session orders only")
         if command.get("notional") is not None or command.get("dollar_amount") is not None:
             raise UnsupportedOrder("This adapter accepts share quantities; dollar-based orders are not enabled")
         quantity = decimal_string(command.get("quantity"))
@@ -83,7 +89,7 @@ class Adapter:
                 "symbol": self._symbol(command.get("symbol")), "side": side, "type": kind,
                 "quantity": quantity, "time_in_force": "gfd" if tif == "day" else "gtc",
                 "market_hours": "regular_hours",
-                "ref_id": str(uuid.uuid5(uuid.NAMESPACE_URL, "broker-api-scripts:robinhood:equity:" + command["id"]))}
+                "ref_id": self.correlation(command["id"])}
         if kind == "limit":
             body["limit_price"] = decimal_string(command.get("limit_price"))
         elif command.get("limit_price") is not None:
@@ -178,6 +184,7 @@ class Adapter:
             body.extend(chunk)
         return json.loads(body)
 
+    @latency.timed("broker_request", "robinhood_mcp", arg=1)
     def _rpc(self, method, params=None, *, mutation=False, notification=False):
         import requests
         token = self.config.get("access_token")
@@ -468,7 +475,7 @@ class Adapter:
                 "short_selling_tradability": row.get("short_selling_tradability"),
                 "instrument": row, "reason": "Listing and account-type eligibility; no confirmed LULD auction route or borrow inventory"}
 
-    def place_order(self, command):
+    def _reviewed_order(self, command):
         body = self.build_order(command)
         body.update(self._account_params())
         self._account_record(trading=True)
@@ -498,11 +505,17 @@ class Adapter:
             for key in ["quantity"] + (["limit_price"] if body["type"] == "limit" else []):
                 if not self._same_decimal(review.get(key), body[key]):
                     raise BrokerError("Robinhood review did not confirm the requested ticket amounts")
+        return body
+
+    def place_order(self, command):
+        with submission_checks():
+            body = self._reviewed_order(command)
         result = self._call_tool("place_equity_order", body, mutation=True)
         row = result.get("order")
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
             raise OutcomeUnknown("Robinhood returned no placed order ID; it may require in-app approval. Reconcile before retrying")
-        if row.get("ref_id") != body["ref_id"] or row.get("symbol") != body["symbol"] or row.get("side") != body["side"]:
+        if (row.get("account_number", body["account_number"]) != body["account_number"]
+                or row.get("ref_id") != body["ref_id"] or row.get("symbol") != body["symbol"] or row.get("side") != body["side"]):
             raise OutcomeUnknown("Robinhood order acknowledgement does not match the client ticket; reconcile before retrying")
         if not self._same_decimal(row.get("quantity"), body["quantity"]):
             raise OutcomeUnknown("Robinhood acknowledgement returned another quantity; reconcile before retrying")
@@ -520,12 +533,13 @@ class Adapter:
         except (ValueError, TypeError, ArithmeticError):
             return False
 
-    def open_stock_orders(self):
+    def open_stock_orders(self, *, include_pending=False):
         self._account_record()
         rows = self._orders()
         if any(row.get("state") not in OPEN_STATES | PENDING_STATES | CLOSED_STATES for row in rows):
             raise BrokerError("Robinhood returned an unrecognized equity order state; no cancellations sent")
-        return [{**row, "order_id": row["id"]} for row in rows if row["state"] in OPEN_STATES]
+        states = OPEN_STATES | PENDING_STATES if include_pending else OPEN_STATES
+        return [{**row, "order_id": row["id"]} for row in rows if row["state"] in states]
 
     def stock_order_detail(self, order_id):
         if not isinstance(order_id, str) or not order_id or order_id != order_id.strip():
@@ -584,7 +598,8 @@ class Adapter:
         positions = [position(row.get("symbol"), row.get("quantity"), row.get("average_buy_price"),
                               available_qty=number(row.get("shares_available_for_sells"), "available shares"))
                      for row in self.positions()]
-        return {"cash": cash, "cash_by_currency": {"USD": cash}, "buying_power_by_currency": buying_power,
+        return {"cash": cash, "cash_by_currency": {"USD": cash}, "available_cash_by_currency": {"USD": cash},
+                "buying_power_by_currency": buying_power,
                 "positions": positions, "cash_basis": "available_cash_including_early_access"}
 
     def snapshot_order(self, row, observed_at):

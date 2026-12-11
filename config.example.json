@@ -49,6 +49,9 @@
       }
     },
     "robinhood": {
+      "state_dir": ".state",
+      "ioc_policy": "timed_cancel",
+      "ioc_cancel_after_seconds": 1,
       "access_token": "${ROBINHOOD_ACCESS_TOKEN}",
       "account_number": "${ROBINHOOD_ACCOUNT_NUMBER}",
       "timezone": "America/New_York",
@@ -68,11 +71,14 @@
       "asset_class": "us_equity",
       "market": "US",
       "routing": {
-        "account_id": "ACC-ROBINHOOD",
-        "account_num_id": 2
+        "account_id": "",
+        "account_num_id": null
       }
     },
     "alpaca": {
+      "state_dir": ".state",
+      "ioc_policy": "timed_cancel",
+      "ioc_cancel_after_seconds": 1,
       "trading_enabled": false,
       "journal_account": "",
       "timezone": "America/New_York",
@@ -94,11 +100,14 @@
       "asset_class": "us_equity",
       "market": "US",
       "routing": {
-        "account_id": "ACC-ALPACA",
-        "account_num_id": 3
+        "account_id": "",
+        "account_num_id": null
       }
     },
     "tradestation": {
+      "state_dir": ".state",
+      "ioc_policy": "timed_cancel",
+      "ioc_cancel_after_seconds": 1,
       "trading_enabled": false,
       "journal_account": "",
       "timezone": "America/New_York",
@@ -122,17 +131,20 @@
       "asset_class": "us_equity",
       "market": "US",
       "routing": {
-        "account_id": "ACC-TRADESTATION",
-        "account_num_id": 4
+        "account_id": "",
+        "account_num_id": null
       }
     },
     "longbridge": {
+      "state_dir": ".state",
+      "ioc_policy": "timed_cancel",
+      "ioc_cancel_after_seconds": 1,
       "app_key": "${LONGBRIDGE_APP_KEY}",
       "app_secret": "${LONGBRIDGE_APP_SECRET}",
       "access_token": "${LONGBRIDGE_ACCESS_TOKEN}",
       "http_url": "https://openapi.longbridge.com",
       "data_center": "ap",
-      "journal_account": "longbridge-ap-live-account-1",
+      "journal_account": "",
       "timezone": "America/New_York",
       "timeout": 20,
       "fok_policy": "native",
@@ -149,17 +161,20 @@
       "asset_class": "us_equity",
       "market": "US",
       "routing": {
-        "account_id": "ACC-LONGBRIDGE",
-        "account_num_id": 5
+        "account_id": "",
+        "account_num_id": null
       }
     },
     "webull": {
+      "state_dir": ".state",
+      "ioc_policy": "timed_cancel",
+      "ioc_cancel_after_seconds": 1,
       "app_key": "${WEBULL_APP_KEY}",
       "app_secret": "${WEBULL_APP_SECRET}",
       "account_id": "${WEBULL_ACCOUNT_ID}",
       "api_endpoint": "api.webull.com",
       "region": "us",
-      "journal_account": "webull-us-live-account-1",
+      "journal_account": "",
       "timezone": "America/New_York",
       "timeout": 20,
       "query_interval": 1.1,
@@ -178,8 +193,8 @@
       "asset_class": "us_equity",
       "market": "US",
       "routing": {
-        "account_id": "ACC-WEBULL",
-        "account_num_id": 6
+        "account_id": "",
+        "account_num_id": null
       }
     },
     "zhuorui": {
