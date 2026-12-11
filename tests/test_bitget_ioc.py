@@ -114,7 +114,10 @@ def test_overnight_market_ioc_is_rejected_before_submission():
 
 
 @pytest.mark.parametrize("kind", ["limit", "market"])
-def test_waits_one_second_after_acceptance_then_cancels_partial_remainder(runner, kind):
+@pytest.mark.parametrize("duration", [None, 0, 4000, 4589, 6000])
+def test_ticket_delay_after_acceptance_then_cancel_partial_remainder(runner, kind, duration):
+    opts = {} if duration is None else {"ioc_cancel_after_ms": duration}
+    wait = 1 if duration is None else duration / 1000
     clock, events = [100.0], []
     row = detail(orderType="MO" if kind == "market" else "LO",
                  price=None if kind == "market" else "190.5", executedQuantity="0.05")
@@ -124,7 +127,7 @@ def test_waits_one_second_after_acceptance_then_cancels_partial_remainder(runner
         nonlocal canceled
         events.append((method, path, clock[0], payload))
         if path.endswith("place-order"):
-            clock[0] += 1.2  # A slow submission still gets the full one-second hold.
+            clock[0] += 1.2  # Start the clock only after receiving the ticket.
             return {"orderId": "accepted-id"}
         if path.endswith("cancel-order"):
             canceled = True
@@ -135,21 +138,21 @@ def test_waits_one_second_after_acceptance_then_cancels_partial_remainder(runner
     with patch.object(timed.time, "monotonic", side_effect=lambda: clock[0]), \
          patch.object(timed.time, "time", side_effect=lambda: 1700000000 + clock[0]), \
          patch.object(timed.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)) as sleep:
-        result = runner.process(payload(order_type=kind, limit_price=None if kind == "market" else "190.50"))
-        duplicate = runner.process(payload(order_type=kind, limit_price=None if kind == "market" else "190.50"))
+        result = runner.process(payload(**opts, order_type=kind, limit_price=None if kind == "market" else "190.50"))
+        duplicate = runner.process(payload(**opts, order_type=kind, limit_price=None if kind == "market" else "190.50"))
     writes = [event for event in events if event[0] == "POST"]
     assert len(writes) == 2
     assert writes[1][1] == PREFIX + "/trade/cancel-order"
-    assert writes[1][2] == pytest.approx(102.2)
+    assert writes[1][2] == pytest.approx(101.2 + wait)
     assert writes[1][3] == {"orderId": "accepted-id", "symbol": "AAPL.US"}
-    assert sum(call.args[0] for call in sleep.call_args_list) == pytest.approx(1)
+    assert sum(call.args[0] for call in sleep.call_args_list) == pytest.approx(wait)
     assert writes[0][3]["timeInForce"] == "Day"
     assert result["data"]["order"]["executedQuantity"] == "0.05"
     assert result["data"]["cancellation_confirmed"] is True
     assert result["data"]["native_ioc"] is False
     assert duplicate["duplicate"] is True and runner.trading_enabled()
     record = json.loads(runner.journal.db.execute("SELECT record FROM timed_cancellations").fetchone()[0])
-    assert record["deadline_at"] - record["accepted_at"] == 1
+    assert record["deadline_at"] - record["accepted_at"] == pytest.approx(wait)
 
 
 def test_instrument_and_detail_reads_complete_inside_the_verified_ticket_window(runner):

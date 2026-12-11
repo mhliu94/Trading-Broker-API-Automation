@@ -74,7 +74,10 @@ def prepare(adapter, broker, command):
         if command.get("auction_intent"):
             raise UnsupportedOrder("Timed cancellation cannot preserve LULD reopening-auction intent")
         delay_key = "ioc_cancel_after_seconds" if ioc else "cancel_after_seconds"
-        delay = _seconds(adapter.config.get(delay_key, 1), delay_key, 300)
+        if ioc and "ioc_cancel_after_ms" in command:
+            delay = converted.pop("ioc_cancel_after_ms") / 1000
+        else:
+            delay = _seconds(adapter.config.get(delay_key, 1), delay_key, 300)
         _delays(adapter)
         tif = "day"
         converted["time_in_force"] = tif
