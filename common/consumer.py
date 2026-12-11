@@ -191,12 +191,26 @@ def _consume(runner, config, max_messages=0):
         next_monitor_health = 0.0
         next_ticket_check = 0.0
         check_ticket_links = runner.execute and runner.broker != "zhuorui" and isinstance(getattr(runner, "journal", None), Journal)
+        if check_ticket_links:
+            runner.start_ioc_timers()
         while not stopped:
             if health and health.should_stop():break
+            if check_ticket_links:
+                try:
+                    runner.collect_iocs()
+                except BrokerError as exc:
+                    print(encoded({"event": "ioc_recovery_required", "error_type": type(exc).__name__}), flush=True)
+                    if type(exc).__name__ == "AuthenticationError":
+                        authentication_required = True
+                        break
+                    if not automatic_reconciliation:
+                        reconciliation_required = True
+                        break
+                    schedule_reconciliation()
             if check_ticket_links and time.monotonic() >= next_ticket_check:
                 from .timed_cancel import verified_ioc_ids
                 for command_id in verified_ioc_ids(runner.journal, runner.scope):
-                    runner.recover_verified_ioc(command_id)
+                    runner.resume_linked_ioc(command_id)
                 next_ticket_check = time.monotonic() + 1
             if automatic_reconciliation and time.monotonic() >= next_reconciliation:
                 reconcile()
@@ -257,6 +271,12 @@ def _consume(runner, config, max_messages=0):
                     if max_messages and processed >= max_messages:return
     finally:
         consumer.close()
+        if isinstance(getattr(runner, "journal", None), Journal) and hasattr(runner, "drain_iocs"):
+            try:
+                runner.drain_iocs()
+            except BrokerError as exc:
+                reconciliation_required = True
+                print(encoded({"event": "ioc_recovery_required", "error_type": type(exc).__name__}), flush=True)
         if monitor:monitor.close()
         if reporter:reporter.close()
         if publisher:publisher.close()

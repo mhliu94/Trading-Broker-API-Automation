@@ -96,3 +96,40 @@ def test_manual_id_after_missing_reply_starts_new_deadline(tmp_path):
         assert r.recover_verified_ioc(pending["command_id"])["terminal_confirmed"]
         assert len(calls) == 1 and calls[0] >= linked["ioc_cancel_due_at"] - .005
     finally:r.close()
+
+def test_independent_timers_can_overlap_and_transfer_still_waits(tmp_path, monkeypatch):
+    runner = Runner("bitget", config(), True, tmp_path / "orders.sqlite3")
+    runner.start_ioc_timers()
+    runner.adapter._stock_instrument = Mock(return_value=instrument()["list"][0])
+    placed, settled = [], []
+    started, release = Event(), Event()
+
+    def place(command):
+        placed.append(command["id"])
+        return {"orderId": "ticket-" + command["id"]}
+
+    def finish(adapter, broker, journal, scope, record, **kw):
+        if record["command_id"] == "first":
+            started.set()
+            assert release.wait(4)
+        settled.append(record["command_id"])
+        result = timed_cancel._result(record, "no_action", terminal_confirmed=True)
+        record["result"] = result
+        timed_cancel._save(journal, scope, record, "complete")
+        return result
+
+    monkeypatch.setattr(runner.adapter, "place_order", place)
+    monkeypatch.setattr(timed_cancel, "_finish_pending", finish)
+    try:
+        receipt = runner.process(payload(id="first"))
+        assert receipt["data"]["completion_pending"] and started.wait(2)
+        assert runner.process(payload(id="first"))["duplicate"]
+        assert runner.process(payload(id="second"))["data"]["completion_pending"]
+        assert placed == ["first", "second"]
+        release.set()
+        result = runner.process(payload(id="transfer", trading_mode="T"))
+        assert result["data"]["terminal_confirmed"]
+        assert sorted(settled) == ["first", "second", "transfer"]
+    finally:
+        release.set()
+        runner.close()

@@ -432,7 +432,7 @@ def _finish_pending(adapter, broker, journal, scope, record, *, remaining=None):
     return _poll(adapter, broker, journal, scope, record)
 
 
-def execute(adapter, broker, command, journal, scope):
+def execute(adapter, broker, command, journal, scope, *, managed=(), defer_ioc=False):
     """Submit once, then request cancellation at the deadline and confirm detail."""
     converted, plan = prepare(adapter, broker, command)
     if not plan["enabled"]:
@@ -453,7 +453,7 @@ def execute(adapter, broker, command, journal, scope):
         # This is the sole retryable submission state, after credentials repair.
         with journal.db:
             journal.db.execute("DELETE FROM timed_cancellations WHERE scope=? AND command_id=?", (scope, identity))
-    if unresolved(journal, scope):
+    if any(row["command_id"] not in managed for row in unresolved(journal, scope)):
         raise OutcomeUnknown("An earlier timed order requires recovery or reconciliation before new submissions")
     dispatch_at = time.time()
     record = {"command_id": identity, "broker": broker, "command": converted, "request": plan["request"],
@@ -461,6 +461,8 @@ def execute(adapter, broker, command, journal, scope):
               "requested_time_in_force": plan["requested_time_in_force"],
               "dispatch_at": dispatch_at, "cancel_after_seconds": plan["cancel_after_seconds"],
               "deadline_at": None if plan["requested_time_in_force"] == "ioc" else dispatch_at + plan["cancel_after_seconds"]}
+    if defer_ioc and plan["requested_time_in_force"] == "ioc":
+        record["background_ioc"] = True
     with journal.db:
         journal.db.execute("INSERT INTO timed_cancellations VALUES (?,?,?,?,?,?)",
                            (scope, identity, broker, digest, record["state"], encoded(record)))
@@ -478,6 +480,23 @@ def execute(adapter, broker, command, journal, scope):
             known_at = time.time()
             with journal.db:
                 remember_ioc_ticket(journal.db, scope, identity, ticket, known_at)
+                if defer_ioc:
+                    proof = journal.db.execute(
+                        "SELECT order_id,known_at,conflict FROM ioc_ticket_clocks WHERE scope=? AND command_id=?",
+                        (scope, identity)).fetchone()
+                    if proof[0] == ticket and not proof[2]:
+                        record.update(submission=response, order_id=ticket, accepted_at=proof[1],
+                                      deadline_at=proof[1] + record["cancel_after_seconds"],
+                                      state="cancel_pending")
+                        # An independent observer may already own the ticket.
+                        # Never overwrite its dispatch marker or terminal result.
+                        changed = journal.db.execute(
+                            "UPDATE timed_cancellations SET record=?,state='cancel_pending' "
+                            "WHERE scope=? AND command_id=? AND state='submission_pending'",
+                            (encoded(record), scope, identity)).rowcount
+                        if changed:
+                            return _result(record, "submitted", terminal_confirmed=False,
+                                           completion_pending=True)
         return drive_verified_ioc(adapter, broker, journal, scope, identity, response=response, error=error)
     if error is not None:
         return _submission_failure(journal, scope, record, error)
@@ -512,7 +531,8 @@ def _submission_failure(journal, scope, record, exc):
 def drive_verified_ioc(adapter, broker, journal, scope, identity, *, response=None, error=None):
     """One cancellation owner across submit replies, status observers and operator links."""
     from .locking import operation_lock
-    lock_key = hashlib.sha256(scope.encode()).hexdigest()[:16]
+    # Serialize observers of the same order. Unrelated tickets have independent deadlines.
+    lock_key = hashlib.sha256(encoded([scope, identity]).encode()).hexdigest()[:32]
     lock_path = journal.path.with_suffix("." + lock_key + ".ioc.lock")
     with operation_lock(lock_path, timeout=300):
         found = journal.db.execute("SELECT record FROM timed_cancellations WHERE scope=? AND command_id=?",

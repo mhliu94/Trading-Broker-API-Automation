@@ -1,11 +1,14 @@
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from datetime import datetime, timezone
 import hashlib
+import json
 import math
 import time
 from pathlib import Path
 from .commands import normalize, validate_age
 from .errors import AuthenticationError, BrokerError, CancellationDiscoveryError, CommandError, ConfigurationError, OutcomeUnknown, RequestRejected, UnsupportedOrder
-from .journal import Journal
+from .journal import Journal, encoded
 from .locking import operation_lock
 from .registry import adapter_for
 from .utils import today_window, iso_utc
@@ -23,11 +26,74 @@ class Runner:
         self.journal_path = Path(journal_path) if journal_path else None
         self.lock_path = self.journal_path.with_suffix("." + hashlib.sha256(self.scope.encode()).hexdigest()[:16] + ".lock") if self.journal_path else None
 
+        self._timers = None
+        self._jobs = {}
+
+    def start_ioc_timers(self):
+        if self._timers is None:
+            self._timers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="broker-ioc")
+
+    def drain_iocs(self):
+        if self._timers is not None:
+            self._timers.shutdown(wait=True)
+            self._timers = None
+        self.collect_iocs()
+
+    def resume_linked_ioc(self, command_id):
+        """A late broker reference keeps the original execution policy."""
+        if command_id in self._jobs:
+            return
+        row = self.journal.db.execute(
+            "SELECT record FROM timed_cancellations WHERE scope=? AND command_id=?",
+            (self.scope, command_id)).fetchone()
+        if not row or not json.loads(row[0]).get("background_ioc"):
+            self.recover_verified_ioc(command_id)
+            return
+        self._await_capacity(True)
+        self._jobs[command_id] = self._timers.submit(self._settle_ioc, command_id)
+
+    def collect_iocs(self):
+        for identity, job in list(self._jobs.items()):
+            if job.done():
+                del self._jobs[identity]
+                job.result()
+
+    def _settle_ioc(self, identity, receipt=None):
+        from .timed_cancel import drive_verified_ioc
+        journal = Journal(self.journal_path)
+        try:
+            data = drive_verified_ioc(self.adapter, self.broker, journal, self.scope, identity)
+            if receipt is not None:
+                # A late link retains its separate operator reconciliation.
+                # Replace only the exact receipt written by this consumer.
+                result = dict(receipt, data=data)
+                if not data.get("terminal_confirmed"):
+                    result.update(status="unknown", submission_outcome="unknown")
+                with journal.db:
+                    journal.db.execute(
+                        "UPDATE commands SET state=?, result=? WHERE scope=? AND id=? AND state='submitted' AND result=?",
+                        (result["status"], encoded(result), self.scope, identity, encoded(receipt)))
+            if data.get("authentication_error"):
+                raise AuthenticationError("Authentication failed during IOC settlement")
+            if not data.get("terminal_confirmed"):
+                raise OutcomeUnknown("Unconfirmed IOC cancellation requires recovery")
+        finally:
+            journal.close()
+
+    def _await_capacity(self, background):
+        if self._jobs:
+            if not background:
+                wait(self._jobs.values())
+            elif len(self._jobs) >= 2:
+                wait(self._jobs.values(), return_when=FIRST_COMPLETED)
+            self.collect_iocs()
+
     def unresolved_timed(self):
         if not self.journal or self.broker == "zhuorui":
             return []
         from .timed_cancel import unresolved
-        return unresolved(self.journal, self.scope)
+        return [row for row in unresolved(self.journal, self.scope)
+                if row["command_id"] not in self._jobs]
 
     def trading_enabled(self):
         return self.config.get("trading_enabled") is True and (not self.journal or (
@@ -48,7 +114,6 @@ class Runner:
                 return {"status": "reconciliation_required" if outstanding else "ok",
                         "broker": self.broker, "data": data, "orders_replayed": False}
             from .timed_cancel import recover
-            import json
             results = recover(self.adapter, self.broker, self.journal, self.scope)
             waiting = {row["id"] for row in self.journal.unresolved(self.scope)}
             # A crash can occur after the timed workflow persisted terminal
@@ -129,6 +194,10 @@ class Runner:
             cached = self.journal.lookup(self.scope, command)
             if cached is not None:
                 return {**cached, "duplicate": True}
+        background = (self._timers is not None and command.get("time_in_force") == "ioc"
+                      and str(payload.get("trading_mode", "")).strip().upper() != "T")
+        if action in {"place_order", "cancel_order", "cancel_open_orders"}:
+            self._await_capacity(background)
         if action == "place_order":
             if self.execute and self.journal and (self.journal.unresolved(self.scope) or self.unresolved_timed()):
                 raise ConfigurationError("An earlier account operation is unresolved; inspect/reconcile the journal before new submissions")
@@ -196,7 +265,8 @@ class Runner:
                 dispatch_started = True
                 if timed_plan and timed_plan["enabled"]:
                     from .timed_cancel import execute
-                    data = execute(self.adapter, self.broker, command, self.journal, self.scope)
+                    data = execute(self.adapter, self.broker, command, self.journal, self.scope,
+                                   managed=self._jobs, defer_ioc=background)
                 else:
                     data = self.adapter.place_order(command)
             elif action in {"cancel_order", "cancel_open_orders"}:
@@ -236,7 +306,7 @@ class Runner:
                 if data.get("status") == "outcome_unknown":
                     result["status"] = "authentication_required" if data.get("authentication_error") else "unknown"
                     result["submission_outcome"] = "unknown"
-                elif not data.get("terminal_confirmed"):
+                elif not data.get("terminal_confirmed") and not data.get("completion_pending"):
                     result["status"] = "unknown"
             if action in {"cancel_order", "cancel_open_orders"}:
                 result["status"] = {"cancel_requested":"cancel_requested", "no_action":"ok", "cancel_rejected":"rejected", "outcome_unknown":"unknown"}.get(data.get("status"), "unknown")
@@ -273,8 +343,14 @@ class Runner:
                 result['feedback_created_at'] = command_time(payload, kafka_timestamp_ms)
                 result.setdefault('observed_at', iso_utc(datetime.now(timezone.utc)))
             self.journal.finish(self.scope, command["id"], result)
+            if background and timed_plan and result.get("data", {}).get("completion_pending"):
+                self._jobs[command["id"]] = self._timers.submit(
+                    copy_context().run, self._settle_ioc, command["id"], result)
         return result
 
     def close(self):
-        if self.journal:
-            self.journal.close()
+        try:
+            self.drain_iocs()
+        finally:
+            if self.journal:
+                self.journal.close()
