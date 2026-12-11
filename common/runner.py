@@ -26,12 +26,13 @@ class Runner:
         self.journal_path = Path(journal_path) if journal_path else None
         self.lock_path = self.journal_path.with_suffix("." + hashlib.sha256(self.scope.encode()).hexdigest()[:16] + ".lock") if self.journal_path else None
 
+        self._ioc_capacity = 10 if broker == "bitget" else 2
         self._timers = None
         self._jobs = {}
 
     def start_ioc_timers(self):
         if self._timers is None:
-            self._timers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="broker-ioc")
+            self._timers = ThreadPoolExecutor(max_workers=self._ioc_capacity, thread_name_prefix="broker-ioc")
 
     def drain_iocs(self):
         if self._timers is not None:
@@ -62,7 +63,9 @@ class Runner:
         from .timed_cancel import drive_verified_ioc
         journal = Journal(self.journal_path)
         try:
-            data = drive_verified_ioc(self.adapter, self.broker, journal, self.scope, identity)
+            response = receipt["data"].get("submission") if receipt is not None else None
+            data = drive_verified_ioc(self.adapter, self.broker, journal, self.scope, identity,
+                                      response=response)
             if receipt is not None:
                 # A late link retains its separate operator reconciliation.
                 # Replace only the exact receipt written by this consumer.
@@ -84,7 +87,7 @@ class Runner:
         if self._jobs:
             if not background:
                 wait(self._jobs.values())
-            elif len(self._jobs) >= 2:
+            elif len(self._jobs) >= self._ioc_capacity:
                 wait(self._jobs.values(), return_when=FIRST_COMPLETED)
             self.collect_iocs()
 
@@ -194,8 +197,9 @@ class Runner:
             cached = self.journal.lookup(self.scope, command)
             if cached is not None:
                 return {**cached, "duplicate": True}
+        transfer = str(payload.get("trading_mode", "")).strip().upper() == "T"
         background = (self._timers is not None and command.get("time_in_force") == "ioc"
-                      and str(payload.get("trading_mode", "")).strip().upper() != "T")
+                      and (self.broker == "bitget" or not transfer))
         if action in {"place_order", "cancel_order", "cancel_open_orders"}:
             self._await_capacity(background)
         if action == "place_order":

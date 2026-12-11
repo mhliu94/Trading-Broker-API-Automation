@@ -493,13 +493,14 @@ def execute(adapter, broker, command, journal, scope, *, managed=(), defer_ioc=F
                                       state="cancel_pending")
                         # An independent observer may already own the ticket.
                         # Never overwrite its dispatch marker or terminal result.
-                        changed = journal.db.execute(
+                        journal.db.execute(
                             "UPDATE timed_cancellations SET record=?,state='cancel_pending' "
                             "WHERE scope=? AND command_id=? AND state='submission_pending'",
-                            (encoded(record), scope, identity)).rowcount
-                        if changed:
-                            return _result(record, "submitted", terminal_confirmed=False,
-                                           completion_pending=True)
+                            (encoded(record), scope, identity))
+                        # If the monitor already claimed the ticket, join its
+                        # per-order lock on a timer thread, never on intake.
+                        return _result(record, "submitted", terminal_confirmed=False,
+                                       completion_pending=True)
         return drive_verified_ioc(adapter, broker, journal, scope, identity, response=response, error=error)
     if error is not None:
         return _submission_failure(journal, scope, record, error)
