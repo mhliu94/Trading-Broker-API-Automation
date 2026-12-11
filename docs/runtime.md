@@ -100,7 +100,7 @@ Live worker startup performs this recovery before intake. Durable terminal evide
 
 This records your reviewed evidence; it does not independently prove it and never sends a trade. `found` on a previously unidentified timed submission retains cancellation responsibility and requires exact-ticket verification during recovery. An uncertain cancellation is never reset into a new cancellation attempt. Contradictory replacement of a persisted broker ID is rejected. Ordinary native-order uncertainty likewise requires reconciliation before a new command ID is used.
 
-A transport-authentication refusal that proves no submission was accepted releases only that safe submission reservation. The worker stops without committing the input so credentials can be repaired and the worker explicitly restarted; normal staleness checks still apply. Timeouts, server failures, or authentication problems after an accepted submission never receive this retry permission. They remain unresolved. Snapshots also stop intake on authentication failures rather than presenting stale account data as current.
+Bitget records an authentication refusal that proves no placement was accepted as a final rejection. The listener stages order-status feedback and commits the input before stopping for credential repair. Redelivery returns the recorded rejection. Other adapters can release a reservation on a proven pre-acceptance authentication refusal and leave the input uncommitted for credential repair. Timeouts, server failures, or authentication problems after an accepted submission never receive this retry permission. They remain unresolved. Snapshots also stop intake on authentication failures rather than presenting stale account data as current.
 
 ## Deployment boundary
 

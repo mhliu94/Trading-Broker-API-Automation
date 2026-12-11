@@ -452,8 +452,11 @@ def execute(adapter, broker, command, journal, scope, *, managed=(), defer_ioc=F
             return {**previous["result"], "duplicate": True}
         if previous["state"] != "authentication_rejected":
             raise OutcomeUnknown("This timed order already dispatched; use recovery, never resubmit")
-        # A prior HTTP authentication refusal proves the order was not accepted.
-        # This is the sole retryable submission state, after credentials repair.
+        if broker == "bitget":
+            # Older workers could release the outer command reservation. The
+            # durable IOC refusal still belongs to this exact command.
+            raise RequestRejected("Bitget previously refused this order during authentication")
+        # Other adapters retain their credential-repair policy.
         with journal.db:
             journal.db.execute("DELETE FROM timed_cancellations WHERE scope=? AND command_id=?", (scope, identity))
     if any(row["command_id"] not in managed for row in unresolved(journal, scope)):
@@ -519,6 +522,11 @@ def _submission_failure(journal, scope, record, exc):
         raise exc
     if isinstance(exc, AuthenticationError):
         record["authentication_error"] = True
+        if exc.no_submission and record["broker"] == "bitget":
+            record["result"] = _result(record, "rejected", terminal_confirmed=False,
+                                       submission_outcome="not_submitted", message=str(exc))
+            _save(journal, scope, record, "complete")
+            raise exc
         if exc.no_submission:
             record["result"] = _result(record, "cancel_rejected", terminal_confirmed=False,
                                         message="Authentication rejected the submission before acceptance.")

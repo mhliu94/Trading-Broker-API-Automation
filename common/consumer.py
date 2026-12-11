@@ -251,12 +251,32 @@ def _consume(runner, config, max_messages=0):
                         authentication_required=stopped=True
                         if health:health.update(status="authentication_required",last_result=result)
                         return
+                    denied = (runner.broker == "bitget" and result.get("authentication_required")
+                              and result.get("status") == "rejected"
+                              and result.get("submission_outcome") == "not_submitted")
+                    if denied and publisher is not None:
+                        # The monitor is about to stop. Stage the rejection now,
+                        # using the same outbox and sequence as its normal poll.
+                        from bitget.feedback import CommandFeedback
+                        feedback = CommandFeedback(runner)
+                        feedback.refresh()
+                        rows = [row for row in feedback.rejections() if row["command_id"] == result["id"]]
+                        if len(rows) != 1:
+                            raise ConfigurationError("Missing durable Bitget rejection feedback")
+                        delivery = publisher.publish_orders(rows)
+                        if delivery["failed"]:
+                            print(encoded({"event": "rejection_delivery_pending", "id": result["id"]}), flush=True)
                     if producer and result_topic and result["status"] != "ignored":
                         producer.send(result_topic, key=identity.encode(), value=output).get(timeout=30)
                     # Commit only this record; a snapshot delivery failure below
                     # never replays a financial command or rolls back its journal.
                     tp = TopicPartition(record.topic, record.partition)
                     consumer.commit({tp: OffsetAndMetadata(record.offset + 1, "", -1)})
+                    if denied and not result.get("duplicate"):
+                        authentication_required = stopped = True
+                        if health:
+                            health.update(status="authentication_required", last_result=result)
+                        return
                     if monitor:
                         monitor.notify(result)
                     if result.get("status")=="unknown":

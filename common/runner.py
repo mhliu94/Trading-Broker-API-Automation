@@ -336,9 +336,14 @@ class Runner:
             if isinstance(exc,AuthenticationError):
                 result["status"]="authentication_required"
                 if action=="place_order" and exc.no_submission and self.journal:
-                    self.journal.release_unaccepted_auth(self.scope,command["id"])
-                    result["submission_outcome"]="not_submitted"
-                    journal_order=False
+                    result["submission_outcome"] = "not_submitted"
+                    if self.broker == "bitget":
+                        # Keep the original command reserved across credential
+                        # repair. The monitor can publish this rejection by ID.
+                        result.update(status="rejected", authentication_required=True)
+                    else:
+                        self.journal.release_unaccepted_auth(self.scope, command["id"])
+                        journal_order = False
                 elif mutation:
                     result["submission_outcome"]="unknown"
         if journal_order:
