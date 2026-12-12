@@ -56,6 +56,30 @@ def publisher(tmp_path, producer=None, **kwargs):
     return SnapshotPublisher(tmp_path / "account.publication.sqlite", ROUTING, producer or Producer(), **kwargs)
 
 
+def test_replay_preserves_acked_sequence_and_refuses_multiple_tickets(tmp_path):
+    producer = Producer()
+    pub = publisher(tmp_path, producer)
+    pub.publish_orders([order(command_id="origin")], now=NOW)
+    pub.publish_orders([order(status="CANCELED", filled_quantity=3, average_fill_price=99)], now=NOW)
+    assert producer.snapshots()[-1]["command_id"] == "origin"
+    pub.close()
+    pub = publisher(tmp_path, producer)
+
+    def replay():
+        worker = pub.status_replay()
+        worker.accept({"type":"REPLAY_ORDER_STATUS","account_id":ROUTING["account_id"],
+                       "target_command_id":"origin","ts":datetime.now(timezone.utc).isoformat()})
+        worker.close()
+    replay()
+    assert len(producer.sent) == 3
+    assert producer.sent[-1] == producer.sent[-2]
+    assert pub.publish_orders([order(order_id="2", command_id="origin")], now=NOW)["delivered"] == 1
+    replay()
+    assert len(producer.sent) == 4
+    assert pub.publish_orders([order(order_id="2", command_id="other")], now=NOW)["failed"] == 1
+    pub.close()
+
+
 def test_account_payload_empty_key_numeric_cash_and_basis_are_preserved(tmp_path):
     producer = Producer()
     pub = publisher(tmp_path, producer)

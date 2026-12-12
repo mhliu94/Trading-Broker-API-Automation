@@ -5,7 +5,7 @@ broker state, fill, balance or timestamp. Keep this database across restarts; it
 contains publication sequences, separately from the financial command journal.
 """
 from common import latency
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -182,12 +182,37 @@ class SnapshotPublisher:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS snapshot_publications (account_id TEXT NOT NULL, order_id TEXT NOT NULL, published TEXT, pending TEXT, acknowledgement TEXT, PRIMARY KEY(account_id,order_id))")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS snapshot_command
+            ON snapshot_publications(account_id,json_extract(published,'$.command_id')) WHERE json_valid(published)""")
         self.db.commit()
         self._seen = set()
         self._thread_lock = threading.RLock()
         self.allow_prior_orders = allow_prior_orders
         self.republish_on_restart = republish_on_restart
         self.delivery_observer = None
+
+    def status_replay(self):
+        from .status_replay import StatusReplay
+
+        def lookup(command, ticket):
+            # Independent read connection. Never hold the publisher's lock
+            # while waiting for Kafka or touch a pending delivery.
+            with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                rows = db.execute("""SELECT order_id,published,pending FROM snapshot_publications
+                    WHERE json_valid(published) AND account_id=? AND json_extract(published,'$.command_id')=? LIMIT 2""",
+                    (self.account, command)).fetchall()
+            if len(rows) != 1 or rows[0][2] is not None or (ticket and ticket != rows[0][0]):
+                return None
+            event = validate_order_snapshot(json.loads(rows[0][1]), sequenced=True)
+            self._route(event)
+            if event["order_id"] == rows[0][0]:
+                return event
+
+        def send(event):
+            key = json.dumps([self.account, event["order_id"]], separators=(",", ":")).encode()
+            self.producer.send(self.order_topic, key=key, value=_json(event).encode()).get(timeout=3)
+
+        return StatusReplay(self.account, lookup, send)
 
     def known_orders(self):
         """Validated durable observations, for restoring a monitor after restart."""
@@ -398,6 +423,9 @@ class SnapshotPublisher:
                         raise PublicationError("Existing pending snapshot prevents replacing this order")
                     if previous is not None and previous["created_at"] != snapshot["created_at"]:
                         raise PublicationError("Order created_at changed for an existing order_id")
+                    for field in ("command_id", "client_order_id"):
+                        if previous and previous.get(field) and snapshot.setdefault(field, previous[field]) != previous[field]:
+                            raise PublicationError("Broker ticket changed command identity")
                     if previous and (snapshot["filled_quantity"] < previous["filled_quantity"]
                                      or previous["status"] in TERMINAL and snapshot["status"] not in TERMINAL):
                         result["skipped"] += 1

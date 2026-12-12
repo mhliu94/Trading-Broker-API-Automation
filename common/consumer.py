@@ -102,6 +102,7 @@ def _consume(runner, config, max_messages=0):
                 raise
         else:
             reporter = RuntimeSnapshots(runner,publisher)
+    replay = publisher.status_replay() if publisher is not None else None
     processed = 0
     stopped = False
     authentication_required = False
@@ -240,6 +241,15 @@ def _consume(runner, config, max_messages=0):
                     payload = None
                     try:
                         payload = decode_command(record.value)
+                        if payload.get("type") == "REPLAY_ORDER_STATUS":
+                            if replay is not None:
+                                replay.accept(payload)
+                            tp = TopicPartition(record.topic, record.partition)
+                            consumer.commit({tp: OffsetAndMetadata(record.offset + 1, "", -1)})
+                            processed += 1
+                            if max_messages and processed >= max_messages:
+                                return
+                            continue
                         try:
                             matched = targets(payload, runner.broker, routing, require_account=True)
                         except BrokerError:
@@ -314,6 +324,8 @@ def _consume(runner, config, max_messages=0):
             except BrokerError as exc:
                 reconciliation_required = True
                 print(encoded({"event": "ioc_recovery_required", "error_type": type(exc).__name__}), flush=True)
+        if replay is not None:
+            replay.close()
         if monitor:monitor.close()
         if reporter:reporter.close()
         if publisher:publisher.close()

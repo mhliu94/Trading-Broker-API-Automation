@@ -114,3 +114,18 @@ their difference in milliseconds. `command_execution`, `broker_request` and
 `elapsed_ms`. A short hash of the command ID links related events. Broker
 timestamps retain their original precision. Pickup comparisons across hosts
 include any difference between their clocks.
+
+## Nextgen status recovery
+
+The Kafka listener handles `REPLAY_ORDER_STATUS` separately from trading commands.
+Supply `account_id`, the original `target_command_id`, an offset-aware `ts` and optionally
+the exact `target_order_id`. The worker returns only an already acknowledged, uniquely
+correlated `order-status` snapshot with its original key, sequence and timestamps.
+It accepts requests up to 60 seconds old with five seconds of clock tolerance into the future.
+Only one lookup runs at once, with at most one start per second. A miss stays unresolved.
+No placement, cancellation or broker API call is made by the replay handler.
+
+The common live consumer serves these requests only with snapshot publication enabled.
+Bitget uses the same publication database as the monitor. The query neither calls Stock+
+nor consumes its API quota. Subsequent status-only updates preserve the original command
+binding. Competing tickets and pending deliveries stay with the normal recovery paths.
